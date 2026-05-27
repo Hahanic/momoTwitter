@@ -47,19 +47,28 @@
     </div>
     <div class="w-full">
       <PostCreate v-if="!windowStore.isMobile" />
-      <!-- posts -->
-      <Posts
-        v-for="item in postFeedStore.posts"
-        :key="`${item.type}-${item.data._id}-${item.timestamp}`"
-        :post="item.data"
-        :type="'post'"
-        :isRetweet="item.type === 'retweet'"
-        :retweetedBy="item.retweetedBy"
-      />
-      <div ref="observerEl" class="my-20 flex w-full items-center justify-center">
-        <LoaderIcon v-if="postFeedStore.isLoading" :class="{ 'animate-spin': postFeedStore.isLoading }" :size="26" />
-        <div v-else-if="!canLoadMore && postFeedStore.posts.length >= 0" class="text-sm text-gray-500">
-          {{ t('home.noMoreContent') }}
+      <!-- 虚拟列表：只渲染可视区域，用上下 padding 占位总高度 -->
+      <div ref="listRef" class="virtual-list w-full">
+        <div :style="{ paddingTop: `${topPadding}px`, paddingBottom: `${bottomPadding}px` }">
+          <div
+            v-for="entry in visibleItems"
+            :key="entry.key"
+            :ref="(el) => registerRow(el, entry.key, postFeedStore.activeFeedType)"
+            class="w-full"
+          >
+            <Posts
+              :post="entry.item.data"
+              :type="'post'"
+              :isRetweet="entry.item.type === 'retweet'"
+              :retweetedBy="entry.item.retweetedBy"
+            />
+          </div>
+        </div>
+        <div ref="observerEl" class="my-20 flex w-full items-center justify-center">
+          <LoaderIcon v-if="postFeedStore.isLoading" :class="{ 'animate-spin': postFeedStore.isLoading }" :size="26" />
+          <div v-else-if="!canLoadMore && postFeedStore.posts.length >= 0" class="text-sm text-gray-500">
+            {{ t('home.noMoreContent') }}
+          </div>
         </div>
       </div>
     </div>
@@ -97,7 +106,17 @@
 
 <script setup lang="ts">
 import { LoaderIcon } from 'lucide-vue-next'
-import { ref, computed, onActivated, watchEffect, nextTick } from 'vue'
+import {
+  ref,
+  computed,
+  onActivated,
+  onMounted,
+  onBeforeUnmount,
+  watch,
+  watchEffect,
+  nextTick,
+  type ComponentPublicInstance,
+} from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter, useRoute } from 'vue-router'
 
@@ -120,6 +139,15 @@ const windowStore = useWindowStore()
 const message = useMessage()
 const { t } = useI18n()
 
+type FeedType = 'forYou' | 'following'
+
+// 虚拟列表的默认高度与超出渲染条数
+const defaultItemHeight = 240
+const overscanCount = 6
+const estimateSampleLimit = 20
+
+// 列表容器，用于计算相对滚动位置
+const listRef = ref<HTMLElement | null>(null)
 const loadMorePosts = async () => {
   try {
     await postFeedStore.loadMorePosts()
@@ -131,6 +159,9 @@ const loadMorePosts = async () => {
 const refreshPosts = async () => {
   try {
     await postFeedStore.refreshPosts()
+    resetHeightCache(postFeedStore.activeFeedType)
+    await nextTick()
+    updateListTop()
   } catch (error: any) {
     console.log(error.message || error)
   }
@@ -167,6 +198,220 @@ const scrollToTop = () => {
     behavior: 'smooth',
   })
 }
+
+// 按 feed 维护每条帖子测量高度
+const heightCaches: Record<FeedType, Map<string, number>> = {
+  forYou: new Map(),
+  following: new Map(),
+}
+
+// 统计平均高度，给未测量项做预估
+const heightStats: Record<FeedType, { total: number; count: number }> = {
+  forYou: { total: 0, count: 0 },
+  following: { total: 0, count: 0 },
+}
+
+// 预估高度会随测量动态调整
+const estimatedHeightByFeed = {
+  forYou: ref(defaultItemHeight),
+  following: ref(defaultItemHeight),
+}
+
+const heightVersion = ref(0)
+
+// 写入高度缓存并更新平均值
+const updateRowHeight = (feedType: FeedType, key: string, nextHeight: number) => {
+  if (!nextHeight || Number.isNaN(nextHeight)) return
+  const cache = heightCaches[feedType]
+  const previous = cache.get(key)
+  const estimated = estimatedHeightByFeed[feedType].value
+  const previousHeight = previous ?? estimated
+  if (previous === nextHeight) return
+
+  const offsetsSnapshot = feedType === postFeedStore.activeFeedType ? offsets.value : null
+  const index = feedType === postFeedStore.activeFeedType ? keyIndexMap.value.get(key) : null
+  const itemOffset = offsetsSnapshot && index != null ? offsetsSnapshot[index] : null
+  const scrollTop = feedType === postFeedStore.activeFeedType ? scrollTopWithinList.value : 0
+
+  cache.set(key, nextHeight)
+  const stats = heightStats[feedType]
+  if (previous == null) {
+    stats.count += 1
+    stats.total += nextHeight
+  } else {
+    stats.total += nextHeight - previous
+  }
+
+  if (stats.count > 0 && stats.count <= estimateSampleLimit) {
+    estimatedHeightByFeed[feedType].value = Math.max(120, Math.round(stats.total / stats.count))
+  }
+  heightVersion.value += 1
+
+  const delta = nextHeight - previousHeight
+  if (delta !== 0 && itemOffset != null && itemOffset < scrollTop) {
+    window.scrollBy({ top: delta, behavior: 'auto' })
+  }
+}
+
+const rowObservers = new Map<string, ResizeObserver>()
+
+// 绑定 DOM 测量，ResizeObserver 负责追踪高度变化
+const registerRow = (el: Element | ComponentPublicInstance | null, key: string, feedType: FeedType) => {
+  if (!el) {
+    const observer = rowObservers.get(key)
+    if (observer) {
+      observer.disconnect()
+      rowObservers.delete(key)
+    }
+    return
+  }
+
+  const resolvedElement = el instanceof Element ? el : (el as ComponentPublicInstance).$el
+  if (!(resolvedElement instanceof Element)) return
+  const element = resolvedElement as HTMLElement
+  const height = Math.ceil(element.getBoundingClientRect().height)
+  updateRowHeight(feedType, key, height)
+
+  if (typeof ResizeObserver === 'undefined') return
+  let observer = rowObservers.get(key)
+  if (!observer) {
+    observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.target === element) {
+          const nextHeight = Math.ceil(entry.contentRect.height)
+          updateRowHeight(feedType, key, nextHeight)
+        }
+      }
+    })
+    rowObservers.set(key, observer)
+  } else {
+    observer.disconnect()
+  }
+  observer.observe(element)
+}
+
+const resetHeightCache = (feedType: FeedType) => {
+  heightCaches[feedType].clear()
+  heightStats[feedType].count = 0
+  heightStats[feedType].total = 0
+  estimatedHeightByFeed[feedType].value = defaultItemHeight
+  heightVersion.value += 1
+}
+
+const getItemKey = (item: any) => `${item.type}-${item.data._id}-${item.timestamp}`
+
+const postItemsWithKey = computed(() =>
+  postFeedStore.posts.map((item) => ({
+    item,
+    key: getItemKey(item),
+  }))
+)
+
+const itemKeys = computed(() => postItemsWithKey.value.map((entry) => entry.key))
+
+const keyIndexMap = computed(() => {
+  const map = new Map<string, number>()
+  itemKeys.value.forEach((key, index) => {
+    map.set(key, index)
+  })
+  return map
+})
+
+const activeEstimatedHeight = computed(() => estimatedHeightByFeed[postFeedStore.activeFeedType].value)
+
+// 前缀和数组：每一项的起始偏移
+const offsets = computed(() => {
+  heightVersion.value
+  const keys = itemKeys.value
+  const cache = heightCaches[postFeedStore.activeFeedType]
+  const estimated = activeEstimatedHeight.value
+  const result = new Array(keys.length + 1)
+  result[0] = 0
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index]
+    const height = cache.get(key) ?? estimated
+    result[index + 1] = result[index] + height
+  }
+  return result
+})
+
+const totalHeight = computed(() => {
+  const list = offsets.value
+  return list.length ? list[list.length - 1] : 0
+})
+
+const listTop = ref(0)
+const viewportHeight = ref(typeof window === 'undefined' ? 0 : window.innerHeight)
+
+// 列表在文档中的起点，用于换算窗口滚动
+const updateListTop = () => {
+  if (!listRef.value) return
+  const rect = listRef.value.getBoundingClientRect()
+  listTop.value = rect.top + window.scrollY
+}
+
+const updateViewportHeight = () => {
+  viewportHeight.value = window.innerHeight
+}
+
+const handleResize = () => {
+  updateViewportHeight()
+  updateListTop()
+}
+
+// 当前滚动位置相对列表顶端的偏移
+const scrollTopWithinList = computed(() => Math.max(0, windowStore.scrollY - listTop.value))
+
+// 二分定位滚动位置对应的条目索引
+const findStartIndex = (offsetsList: number[], scrollTop: number) => {
+  let low = 0
+  let high = offsetsList.length - 1
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    if (offsetsList[mid] <= scrollTop) {
+      low = mid + 1
+    } else {
+      high = mid
+    }
+  }
+  return Math.max(0, low - 1)
+}
+
+// 计算可视范围并加入 overscan
+const visibleRange = computed(() => {
+  const totalItems = itemKeys.value.length
+  if (totalItems === 0) {
+    return { start: 0, end: -1 }
+  }
+  const offsetsList = offsets.value
+  const scrollTop = scrollTopWithinList.value
+  const viewHeight = viewportHeight.value || window.innerHeight
+  const startIndex = findStartIndex(offsetsList, scrollTop)
+  const endIndex = findStartIndex(offsetsList, scrollTop + viewHeight)
+  const start = Math.max(0, startIndex - overscanCount)
+  const end = Math.min(totalItems - 1, endIndex + overscanCount)
+  return { start, end }
+})
+
+const visibleItems = computed(() => {
+  const range = visibleRange.value
+  if (range.end < range.start) return []
+  return postItemsWithKey.value.slice(range.start, range.end + 1)
+})
+
+// 上下 padding 维持总高度
+const topPadding = computed(() => {
+  const range = visibleRange.value
+  if (range.end < range.start) return 0
+  return offsets.value[range.start] ?? 0
+})
+
+const bottomPadding = computed(() => {
+  const range = visibleRange.value
+  if (range.end < range.start) return 0
+  const endOffset = offsets.value[range.end + 1] ?? 0
+  return Math.max(0, totalHeight.value - endOffset)
+})
 
 // DOM 元素的引用
 const headerRef = ref<HTMLElement | null>(null)
@@ -219,7 +464,52 @@ onActivated(async () => {
   if (postFeedStore.posts.length === 0) {
     await postFeedStore.loadInitialPosts()
   }
+  await nextTick()
+  updateViewportHeight()
+  updateListTop()
 })
+
+onMounted(() => {
+  updateViewportHeight()
+  updateListTop()
+  window.addEventListener('resize', handleResize, { passive: true })
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', handleResize)
+  observerEl.value = null
+  rowObservers.forEach((observer) => observer.disconnect())
+  rowObservers.clear()
+})
+
+// 切换流或列表长度变化时，更新列表起点
+watch(
+  () => postFeedStore.activeFeedType,
+  () => {
+    heightVersion.value += 1
+    nextTick(() => {
+      updateListTop()
+    })
+  }
+)
+
+watch(
+  () => postFeedStore.posts.length,
+  () => {
+    nextTick(() => {
+      updateListTop()
+    })
+  }
+)
+
+watch(
+  () => windowStore.isMobile,
+  () => {
+    nextTick(() => {
+      updateListTop()
+    })
+  }
+)
 
 const handleMobileMenuOpen = async () => {
   router.push({ path: route.path, query: { ...route.query, modal: 'mobileMenu' } })
@@ -250,5 +540,8 @@ const handleMobileMenuOpen = async () => {
 }
 .active-tab .tab-text-wrapper::after {
   transform: scaleX(1);
+}
+.virtual-list {
+  overflow-anchor: none;
 }
 </style>

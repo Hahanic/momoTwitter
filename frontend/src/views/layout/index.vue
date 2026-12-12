@@ -90,7 +90,7 @@
     </div>
 
     <!-- 返回顶部按钮 -->
-    <div v-if="!windowStore.isMobile" class="fixed right-4 bottom-4 z-11">
+    <div v-if="!windowStore.isMobile && route.name !== 'Messages'" class="fixed right-4 bottom-4 z-11">
       <button
         @click="scrollToTop"
         class="rounded-full bg-[#d4237a] p-2 text-white shadow-md transition-colors hover:cursor-pointer hover:bg-[#bf0e63]"

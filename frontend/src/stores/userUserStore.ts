@@ -31,52 +31,70 @@ const useUserStore = defineStore(
     // 判断用户是否登录
     const isAuthenticated = computed(() => !!user.value && !!accessToken.value)
 
-    // 自主验证并刷新AccessToken
-    async function ensureValidToken(): Promise<void> {
-      if (!isAuthenticated.value) return
-      let needsRefresh = false
-      try {
-        const payload = jwtDecode<{ exp?: number }>(accessToken.value as string)
-        if (!payload.exp) {
-          needsRefresh = true
-        } else {
-          const now = Math.floor(Date.now() / 1000)
-          if (payload.exp - now < 300) {
-            // 5分钟缓冲期
-            needsRefresh = true
-          }
-        }
-      } catch {
-        needsRefresh = true
-      }
-
-      if (needsRefresh) {
+    // HTTP、页面恢复和 Socket 认证共用同一次刷新。
+    let refreshing: Promise<boolean> | null = null
+    let refreshingToken: string | null = null
+    async function ensureValidToken(force = false): Promise<boolean> {
+      if (!isAuthenticated.value) return false
+      const token = accessToken.value
+      if (refreshing && refreshingToken === token) return refreshing
+      if (!force) {
         try {
-          const response = await refreshAccessToken()
-          const newAccessToken = response.accessToken
-          if (newAccessToken) {
-            accessToken.value = newAccessToken
-            console.log('AccessToken 刷新成功')
-          } else {
-            throw new Error('Refresh API did not return an access token.')
-          }
-        } catch (refreshError) {
-          console.error('Failed to refresh token. Logging out.', refreshError)
-          await logout()
+          const { exp } = jwtDecode(accessToken.value!)
+          if (exp && exp > Math.floor(Date.now() / 1000) + 300) return true
+        } catch {
+          // 无法解析时尝试用现有会话刷新。
         }
       }
+      const identity = user.value?._id
+      const unchanged = () => user.value?._id === identity && accessToken.value === token
+      refreshingToken = token
+      refreshing = refreshAccessToken()
+        .then((result) => {
+          if (!unchanged()) return false
+          if (!result.accessToken || result.user?._id !== identity) {
+            user.value = null
+            accessToken.value = null
+            return false
+          }
+          user.value = result.user
+          accessToken.value = result.accessToken
+          return true
+        })
+        .catch((error) => {
+          // 临时断网不等于登录失效。只在服务端明确拒绝时清理本地身份。
+          const status = error?.originalError?.response?.status
+          if ((status === 401 || status === 403) && unchanged()) {
+            user.value = null
+            accessToken.value = null
+          }
+          return false
+        })
+        .finally(() => {
+          if (refreshingToken === token) {
+            refreshingToken = null
+            refreshing = null
+          }
+        })
+      return refreshing
     }
 
     // 检查/更新用户登录信息
     async function checkCurrentUser() {
+      const identity = user.value?._id
       try {
         const res = await fetchCurrentUser()
         if (!res) {
           throw new Error('从服务器返回的数据格式不正确')
         }
-        user.value = res.userProfile
+        if (user.value?._id === identity) user.value = res.userProfile
       } catch (err: any) {
-        user.value = null
+        const response = err?.originalError?.response
+        // 过期令牌的刷新失败可能仅因网络中断，刷新接口已负责处理明确失效的会话。
+        if (response?.status === 401 && response.data?.code !== 'TOKEN_EXPIRED' && user.value?._id === identity) {
+          user.value = null
+          accessToken.value = null
+        }
         console.error('获取当前用户信息失败:', err.message)
       }
     }
@@ -138,20 +156,28 @@ const useUserStore = defineStore(
       return currentUserProfile.value?.username === user.value?.username
     })
     const isLoading = ref(false)
+    let profileRequest = 0
 
     // 获取用户信息
     async function fetchUserProfile(username: string) {
+      const request = ++profileRequest
+      if (currentUserProfile.value?.username !== username) {
+        currentUserProfile.value = null
+        isFollowing.value = false
+      }
       isLoading.value = true
       try {
         // 清空上一次用户帖子相关数据
         userPostStore.resetAll()
         const res = await fetchUserByUsername(username)
+        // 快速切换主页时，只允许最后一次查询决定私信按钮的收件人。
+        if (request !== profileRequest) return
         currentUserProfile.value = res.userProfile
         isFollowing.value = !!res.userProfile.isFollowing
-      } catch (err) {
-        console.error(err)
+      } catch {
+        if (request === profileRequest) console.error('获取用户信息失败')
       } finally {
-        isLoading.value = false
+        if (request === profileRequest) isLoading.value = false
       }
     }
 
@@ -163,7 +189,7 @@ const useUserStore = defineStore(
           throw new Error('从服务器返回的数据格式不正确')
         }
         user.value = res.userProfile
-        if (isSelf) {
+        if (currentUserProfile.value?._id === res.userProfile._id) {
           currentUserProfile.value = res.userProfile
         }
       } catch (err) {
@@ -184,7 +210,7 @@ const useUserStore = defineStore(
           throw new Error('从服务器返回的数据格式不正确')
         }
         isFollowing.value = res.isFollowing
-        if (currentUserProfile.value.username === username) {
+        if (currentUserProfile.value?.username === username) {
           currentUserProfile.value.stats.followersCount!++
         }
       } catch (err) {
@@ -205,7 +231,7 @@ const useUserStore = defineStore(
           throw new Error('从服务器返回的数据格式不正确')
         }
         isFollowing.value = res.isFollowing
-        if (currentUserProfile.value.username === username) {
+        if (currentUserProfile.value?.username === username) {
           currentUserProfile.value.stats.followersCount!--
         }
       } catch (err) {

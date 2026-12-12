@@ -9,9 +9,9 @@
         <Avatar class="h-full w-full" :username="username" :src="avatarUrl" alt="User Avatar" />
       </div>
     </div>
-    <div class="flex" :class="isHtmlContent ? '' : 'pr-6'">
+    <div class="flex max-w-full min-w-0" :class="isHtmlContent ? '' : 'pr-6'">
       <div class="rounded-lg px-4 py-3 shadow-sm dark:bg-[#202327]/70">
-        <p class="whitespace-pre-wrap">{{ content }}</p>
+        <p class="wrap-anywhere whitespace-pre-wrap">{{ content }}</p>
       </div>
     </div>
   </div>
@@ -26,14 +26,14 @@
         <span class="block text-xs text-gray-500">{{ timestamp }}</span>
       </div>
     </div>
-    <div class="flex-1" :class="isHtmlContent ? '' : 'pl-4'">
+    <div class="max-w-full min-w-0 flex-1" :class="isHtmlContent ? '' : 'pl-4'">
       <div
         v-if="isHtmlContent"
         class="markdown-body rounded-lg bg-white px-4 py-3 shadow-sm dark:bg-gray-800/30"
         v-html="content"
       ></div>
       <div v-else class="rounded-lg bg-white px-4 py-3 shadow-sm dark:bg-gray-800/30">
-        <p class="whitespace-pre-wrap">{{ content }}</p>
+        <p class="wrap-anywhere whitespace-pre-wrap">{{ content }}</p>
       </div>
     </div>
   </div>

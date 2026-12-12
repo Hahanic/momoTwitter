@@ -7,13 +7,11 @@
           <div
             class="border-borderWhite dark:border-borderDark flex-1 rounded-2xl border-1 bg-white shadow-sm dark:bg-black"
           >
-            <!-- TODO： 图片显示区域 -->
-            <!-- <div class="w-full px-4 pt-2"></div> -->
             <div class="relative flex pt-3">
               <textarea
+                aria-label="输入消息"
                 ref="textareaRef"
                 v-model="inputMessage"
-                @input="adjustHeight"
                 :placeholder="props.placeholder"
                 rows="1"
                 class="w-full resize-none px-4 text-gray-900 placeholder-gray-500 outline-none dark:text-gray-100"
@@ -28,17 +26,6 @@
                     <ChevronsRight :size="20" />
                   </button>
                 </div>
-                <!-- 文件 -->
-                <button class="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-white">
-                  <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth="2"
-                      d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"
-                    />
-                  </svg>
-                </button>
               </div>
               <button
                 @click="sendMessage"
@@ -112,6 +99,7 @@ watch(
 // 子变 → 父同步
 watch(inputMessage, (val) => {
   emit('update:modelValue', val)
+  adjustHeight()
 })
 
 // 发送消息
@@ -119,7 +107,6 @@ const sendMessage = () => {
   if (inputMessage.value.trim() === '') return
   // 触发父组件事件
   emit('send', inputMessage.value.trim())
-  adjustHeight()
 }
 
 // 调整文本区域高度

@@ -42,11 +42,12 @@ const participantSchema = new mongoose.Schema(
       default: false,
     },
 
-    // 用户最后一次“看到”这个会话的时间，用于计算未读数
+    // 仅记录本人已看到的消息位置，同一毫秒由消息 ID 区分。
     lastReadAt: {
       type: Date,
-      default: Date.now,
+      default: () => new Date(0),
     },
+    lastReadMessageId: { type: mongoose.Schema.Types.ObjectId, ref: 'Message' },
   },
   { _id: false }
 )
@@ -63,6 +64,10 @@ const conversationSchema = new mongoose.Schema(
 
     // 会话的所有参与者
     participants: [participantSchema],
+
+    // 旧会话在下次打开时补齐。空私聊仅在发起方收件箱中可见。
+    privateKey: String,
+    hiddenFor: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
 
     /* --------- 群聊信息 (isGroup: true 时有效) --------- */
     displayName: {
@@ -81,6 +86,7 @@ const conversationSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    lastMessageId: { type: mongoose.Schema.Types.ObjectId, ref: 'Message' },
     // 最后一条消息的摘要，用于在列表页预览
     lastMessageSnippet: {
       type: String,
@@ -93,17 +99,10 @@ const conversationSchema = new mongoose.Schema(
 
 // 1. 核心查询索引：高效查找某个用户的所有会话，并能直接利用此索引按最新消息排序。
 conversationSchema.index({ 'participants.userId': 1, lastMessageAt: -1 })
-// 2. 私聊防重复索引：
+// 数组上的唯一索引会约束单个成员。这里约束排序后的两人组合，兼容无键的存量会话。
 conversationSchema.index(
-  { 'participants.userId': 1 },
-  {
-    unique: true,
-    partialFilterExpression: {
-      isGroup: false,
-      'participants.1': { $exists: true },
-      'participants.2': { $exists: false },
-    },
-  }
+  { privateKey: 1 },
+  { unique: true, partialFilterExpression: { privateKey: { $type: 'string' } } }
 )
 
 const Conversation = mongoose.model('Conversation', conversationSchema)

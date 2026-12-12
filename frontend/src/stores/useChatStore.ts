@@ -1,293 +1,469 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 
-import { getMyConversations, getMessages, createConversationAPI } from '@/api'
+import { useChatDrafts } from './chatDrafts'
+
+import { createConversationAPI, getChatUnread, getConversation, getMessages, getMyConversations } from '@/api'
 import { getSocket } from '@/socket'
 import { useUserStore } from '@/stores'
 import type {
-  Conversation,
+  ChatEvent,
   ChatMessage,
-  SendMessagePayload,
-  CreatePrivateChatPayload,
+  ChatThread,
+  Conversation,
   CreateGroupChatPayload,
+  CreatePrivateChatPayload,
 } from '@/types'
 
-const useChatStore = defineStore('chat', () => {
-  // 会话列表
-  const conversationsMap = ref<Map<string, { cursor: string; conversation: Conversation }>>(new Map())
-  // 每个会话的消息列表
-  const messagesMap = ref<Map<string, ChatMessage[]>>(new Map())
-  // 每个会话是否还有更多历史
-  const hasMoreMap = ref<Map<string, boolean>>(new Map())
-  // 当前激活的会话ID
+function comparePosition(timeA: string, idA: string | undefined, timeB: string, idB?: string) {
+  return (Date.parse(timeA) || 0) - (Date.parse(timeB) || 0) || (idA || '').localeCompare(idB || '')
+}
+
+const compareMessages = (a: ChatMessage, b: ChatMessage) => comparePosition(a.createdAt, a._id, b.createdAt, b._id)
+
+function mergeMessages(thread: ChatThread, batch: ChatMessage[]) {
+  if (!batch.length) return
+  const last = thread.messages[thread.messages.length - 1]
+  if (!last || compareMessages(last, batch[0]) < 0) {
+    thread.messages.push(...batch)
+    return
+  }
+  const byId = new Map(thread.messages.map((msg) => [msg._id, msg]))
+  for (const msg of batch) byId.set(msg._id, msg)
+  thread.messages = Array.from(byId.values()).sort(compareMessages)
+}
+
+export default defineStore('chat', () => {
+  const user = useUserStore()
+  const conversationsMap = reactive(new Map<string, Conversation>())
+  const threads = reactive(new Map<string, ChatThread>())
+  const onlineUserIds = ref(new Set<string>())
   const currentConversationId = ref<string | null>(null)
-  // 发送消息时的
-  const isSendingMessage = ref(false)
-  // 加载状态
+  const connection = ref<'connecting' | 'ready' | 'offline' | 'auth-error'>('connecting')
   const isLoadingConversations = ref(false)
-  const isLoadingMessages = ref(false)
-  const isLoadingMoreMessages = ref(false)
-  // 在线用户集合（仅保存与我有会话关系的其他用户ID）
-  const onlineUserIds = ref<Set<string>>(new Set())
-  // 是否已加载过该会话的历史记录（至少一次分页请求）
-  const historyLoadedMap = ref<Map<string, boolean>>(new Map())
-
-  // 将会话 Map 转换为按最新消息排序的数组，供 UI 使用
-  const conversationList = computed(() => {
-    const list = Array.from(conversationsMap.value.values()).map((item) => item.conversation)
-    list.sort((a, b) => {
-      if (a.isSticky && !b.isSticky) return -1
-      if (!a.isSticky && b.isSticky) return 1
-      return new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime()
-    })
-    return list
+  const listError = ref('')
+  const listCursor = ref<string | null>(null)
+  const listLoaded = ref(false)
+  const extraUnread = reactive(new Map<string, number>())
+  const pendingRequests = new Map<string, Promise<void>>()
+  const local = useChatDrafts()
+  const { drafts, outbox, setDraft, confirmMessage } = local
+  const currentConversation = computed(() => conversationsMap.get(currentConversationId.value || ''))
+  const currentThread = computed(() => threads.get(currentConversationId.value || ''))
+  const conversationList = computed(() =>
+    [...conversationsMap.values()].sort(
+      (a, b) =>
+        Number(b.isSticky) - Number(a.isSticky) || comparePosition(b.lastMessageAt, b._id, a.lastMessageAt, a._id)
+    )
+  )
+  const unreadCount = computed(() => {
+    let total = 0
+    for (const c of conversationsMap.values()) if (!c.isMuted) total += c.unreadCount
+    for (const [id, count] of extraUnread) if (!conversationsMap.has(id)) total += count
+    return total
   })
+  const unreadLabel = computed(() =>
+    unreadCount.value > 99 ? '超过 99 条未读' : unreadCount.value ? unreadCount.value + ' 条未读' : ''
+  )
 
-  // 获取当前激活的会话对象
-  const currentConversation = computed(() => {
-    if (!currentConversationId.value) return null
-    return conversationsMap.value.get(currentConversationId.value) || null
-  })
-
-  // 获取当前会话的消息列表
-  const currentMessages = computed(() => {
-    if (!currentConversationId.value) return []
-    return messagesMap.value.get(currentConversationId.value) || []
-  })
-
-  // 1. 获取所有会话列表
-  async function fetchConversations() {
-    isLoadingConversations.value = true
-    try {
-      const res = await getMyConversations()
-      const newMap = new Map<string, { cursor: string; conversation: Conversation }>()
-      res.conversations.forEach((conv) => {
-        newMap.set(conv._id, { cursor: '', conversation: conv })
-        // 初始标记：尚未加载过历史
-        historyLoadedMap.value.set(conv._id, false)
-      })
-      conversationsMap.value = newMap
-    } catch (error) {
-      console.error('获取会话列表失败:', error)
-    } finally {
-      isLoadingConversations.value = false
-    }
-  }
-
-  // 2. 选择一个会话（核心逻辑）
-  async function selectConversation(id: string | null) {
-    if (!id) {
+  let generation = 0
+  watch(
+    () => user.user?._id,
+    (account) => {
+      generation++
+      pendingRequests.clear()
+      conversationsMap.clear()
+      threads.clear()
+      onlineUserIds.value.clear()
+      extraUnread.clear()
+      local.setAccount(account)
       currentConversationId.value = null
-      return
-    }
-    currentConversationId.value = id
+      listLoaded.value = false
+      listCursor.value = null
+      listError.value = ''
+      isLoadingConversations.value = false
+      connection.value = 'connecting'
+    },
+    { immediate: true, flush: 'sync' }
+  )
 
-    // 第一次进入或未曾拉取历史时必须拉取历史
-    const historyLoaded = historyLoadedMap.value.get(id)
-    if (!historyLoaded) {
-      await fetchMessages(id)
-    } else if (!messagesMap.value.has(id)) {
-      // 异常兜底：如果没有本地消息缓存也拉取一次
-      await fetchMessages(id)
-    }
-    if (!hasMoreMap.value.has(id)) hasMoreMap.value.set(id, true)
-
-    const convHolder = conversationsMap.value.get(id)
-    if (convHolder) {
-      // 标记已读：进入会话时总是发一次 socket 标记，确保后端 lastReadAt 及时更新
-      const socket = getSocket()
-      if (socket && socket.connected) {
-        socket.emit('markRead', { conversationId: id })
-        convHolder.conversation.unreadCount = 0
-        conversationsMap.value.set(id, convHolder)
-      }
-    }
+  function singleFlight(key: string, load: () => Promise<void>) {
+    const pending = pendingRequests.get(key)
+    if (pending) return pending
+    const task = load().finally(() => {
+      if (pendingRequests.get(key) === task) pendingRequests.delete(key)
+    })
+    pendingRequests.set(key, task)
+    return task
   }
 
-  // 3. 获取单个会话的消息
-  async function fetchMessages(id: string, cursor?: string) {
-    const isLoadMore = !!cursor
-    if (isLoadMore) {
-      isLoadingMoreMessages.value = true
-    } else {
-      isLoadingMessages.value = true
-    }
-    try {
-      const res = await getMessages(id, cursor)
-      const existingMessages = messagesMap.value.get(id) || []
-
-      // 将新获取的消息与已有的消息合并（用于分页加载）
-      const allMessages = [...res.messages, ...existingMessages]
-      // 用 Map 去重，key 为 _id
-      const uniqueMessages = Array.from(new Map(allMessages.map((msg) => [msg._id, msg])).values())
-      messagesMap.value.set(id, uniqueMessages)
-
-      // 更新 cursor 与 hasMore
-      const holder = conversationsMap.value.get(id)
-      if (holder) {
-        holder.cursor = res.nextCursor || ''
-        conversationsMap.value.set(id, holder)
-      }
-      hasMoreMap.value.set(id, !!res.nextCursor)
-      // 标记该会话已完成至少一次历史加载
-      historyLoadedMap.value.set(id, true)
-    } catch (error) {
-      console.error(`获取ID为 ${id} 的消息失败:`, error)
-    } finally {
-      if (isLoadMore) {
-        isLoadingMoreMessages.value = false
-      } else {
-        isLoadingMessages.value = false
-      }
-    }
+  function threadFor(id: string) {
+    if (!threads.has(id))
+      threads.set(id, {
+        messages: [],
+        loaded: false,
+        syncing: false,
+        stale: false,
+        loadingOlder: false,
+        error: '',
+        olderError: '',
+        nextCursor: null,
+        latestCursor: null,
+        latestId: null,
+      })
+    return threads.get(id)!
   }
 
-  // 4. 发送消息 通过 socket 发送
-  async function handleSendMessage(payload: SendMessagePayload) {
-    const convId = currentConversationId.value
-    if (!convId) return
-
-    const socket = getSocket()
-    if (socket && socket.connected) {
-      socket.emit('sendMessage', { conversationId: convId, ...payload })
-    } else {
-      console.warn('Socket 未连接，消息未发送')
-    }
+  function updatePresence(id: string, status: 'online' | 'offline') {
+    if (status === 'online') onlineUserIds.value.add(id)
+    else onlineUserIds.value.delete(id)
   }
 
-  // 5. 加载更多
-  async function loadMoreMessages(id: string) {
-    if (!id) return
-    if (isLoadingMoreMessages.value) return
-    // 没有更多
-    const hasMore = hasMoreMap.value.get(id)
-    if (hasMore === false) return
-    const holder = conversationsMap.value.get(id)
-    const cursor = holder?.cursor || ''
-    if (!cursor) {
-      // 如果没有 cursor 说明后端已经无更多
-      hasMoreMap.value.set(id, false)
-      return
-    }
-    await fetchMessages(id, cursor)
+  function missingLatest(thread: ChatThread, conv?: Conversation) {
+    if (!conv?.lastMessageId || thread.latestId === conv.lastMessageId) return false
+    const tail = thread.messages[thread.messages.length - 1]
+    return !tail || comparePosition(conv.lastMessageAt, conv.lastMessageId, tail.createdAt, tail._id) > 0
   }
 
-  // 6. 接收新消息（Socket 调用）
-  function appendIncomingMessage(convId: string, msg: ChatMessage) {
-    const myId = useUserStore().user?._id
-    const list = messagesMap.value.get(convId) || []
-    // 去重
-    if (!list.find((m) => m._id === msg._id)) {
-      messagesMap.value.set(convId, [...list, msg])
-    }
-    const holder = conversationsMap.value.get(convId)
-    if (holder) {
-      holder.conversation.lastMessageSnippet = msg.content || (msg.media?.length ? '[媒体]' : '')
-      holder.conversation.lastMessageAt = msg.createdAt
-      // 如果当前未在此会话界面，则增加未读
-      const senderId = msg.senderId._id
-      if (currentConversationId.value !== convId && senderId && myId && senderId !== myId) {
-        holder.conversation.unreadCount = (holder.conversation.unreadCount || 0) + 1
-      } else if (currentConversationId.value === convId && senderId && myId && senderId !== myId) {
-        // 正在查看该会话且收到对方消息，立即标记已读
-        const socket = getSocket()
-        if (socket && socket.connected) {
-          socket.emit('markRead', { conversationId: convId })
+  function applyConversation(conv: Conversation) {
+    const old = conversationsMap.get(conv._id)
+    if (old) {
+      const newerMessage =
+        comparePosition(old.lastMessageAt, old.lastMessageId, conv.lastMessageAt, conv.lastMessageId) > 0
+      const newerRead =
+        comparePosition(old.lastReadAt, old.lastReadMessageId, conv.lastReadAt, conv.lastReadMessageId) > 0
+      if (newerMessage || newerRead) {
+        // 旧列表响应不能覆盖已经收到的推送。读位置与新消息交错时取一份新快照。
+        if (
+          newerMessage &&
+          comparePosition(conv.lastReadAt, conv.lastReadMessageId, old.lastReadAt, old.lastReadMessageId) > 0
+        ) {
+          void refreshOne(conv._id).catch(() => {})
         }
+        return
       }
-      conversationsMap.value.set(convId, holder)
+    }
+    conversationsMap.set(conv._id, conv)
+    if (conv.peerId && conv.peerOnline !== undefined)
+      updatePresence(conv.peerId, conv.peerOnline ? 'online' : 'offline')
+    extraUnread.delete(conv._id)
+    const thread = threads.get(conv._id)
+    if (thread?.loaded && !thread.syncing && missingLatest(thread, conv)) {
+      thread.stale = true
+      if (currentConversationId.value === conv._id && connection.value === 'ready') void syncThread(conv._id)
     }
   }
 
-  // 7. 接收新会话（Socket 调用）
-  function addNewConversation(conv: Conversation) {
-    if (!conversationsMap.value.has(conv._id)) {
-      conversationsMap.value.set(conv._id, { cursor: '', conversation: conv })
-      historyLoadedMap.value.set(conv._id, false)
-    }
+  function refreshOne(id: string) {
+    const owner = generation
+    return singleFlight('meta:' + id, async () => {
+      // 请求期间可能有更多首发消息到达。只在快照落后且等待期间收到新事件时追一轮。
+      const latest = () => {
+        const items = threads.get(id)?.messages
+        return items?.[items.length - 1]
+      }
+      let requested
+      do {
+        requested = latest()?._id
+        const { conversation } = await getConversation(id)
+        if (generation !== owner) return
+        applyConversation(conversation)
+        const tail = latest()
+        if (!tail || tail._id === conversation.lastMessageId) return
+      } while (requested !== latest()?._id)
+    })
   }
 
-  // 7. 更新会话元信息（Socket 调用）
-  function updateConversationMeta(convId: string, meta: Partial<Conversation>) {
-    const holder = conversationsMap.value.get(convId)
-    if (holder) {
-      holder.conversation = { ...holder.conversation, ...meta }
-      conversationsMap.value.set(convId, holder)
-    }
+  function fetchConversations(more = false) {
+    if (more && !listCursor.value) return Promise.resolve()
+    const owner = generation
+    const cursor = more ? listCursor.value : undefined
+    return singleFlight('inbox', async () => {
+      isLoadingConversations.value = true
+      listError.value = ''
+      try {
+        const page = await getMyConversations(cursor || undefined)
+        if (owner !== generation) return
+        page.conversations.forEach(applyConversation)
+        listCursor.value = page.nextCursor
+        listLoaded.value = true
+        if (!more) extraUnread.clear()
+        if (!more && page.nextCursor) {
+          const { unread } = await getChatUnread()
+          if (owner !== generation) return
+          const firstPage = new Set(page.conversations.map((c) => c._id))
+          const totals = new Map(unread.map((item) => [item._id, item.unreadCount]))
+          for (const [id, count] of totals) {
+            if (!conversationsMap.has(id)) extraUnread.set(id, count)
+          }
+          for (const [id, conv] of conversationsMap) {
+            if (
+              !firstPage.has(id) &&
+              (currentConversationId.value === id || (conv.isMuted ? 0 : conv.unreadCount) !== (totals.get(id) || 0))
+            ) {
+              void refreshOne(id).catch(() => {})
+            }
+          }
+        }
+      } catch {
+        if (owner === generation) listError.value = '会话列表加载失败，请重试'
+      } finally {
+        if (owner === generation) isLoadingConversations.value = false
+      }
+    })
   }
 
-  // 创建私聊/群组
   async function createConversation(params: CreatePrivateChatPayload | CreateGroupChatPayload) {
-    try {
-      const res = await createConversationAPI(params)
-      const newConv = {
-        _id: res.conversation._id,
-        isGroup: res.conversation.isGroup,
-        lastMessageSnippet: res.conversation.lastMessageSnippet,
-        lastMessageAt: res.conversation.lastMessageAt,
-        unreadCount: 0,
-        isSticky: false,
-        isMuted: false,
-        username: res.conversation.username,
-        displayName: res.conversation.displayName,
-        displayAvatar: res.conversation.displayAvatar,
-        // 仅私聊有效
-        peerId: (res.conversation as any).peerId || '',
-      }
-      conversationsMap.value.set(newConv._id, { cursor: '', conversation: newConv })
-      historyLoadedMap.value.set(newConv._id, false)
-      selectConversation(newConv._id)
-      return newConv._id
-    } catch (error) {
-      console.error('创建会话失败:', error)
+    const owner = generation
+    const { conversation } = await createConversationAPI(params)
+    if (owner !== generation) throw Error('当前账号已更改')
+    applyConversation(conversation)
+    return conversation._id
+  }
+
+  function mergeHistory(id: string, thread: ChatThread, items: ChatMessage[]) {
+    mergeMessages(thread, items)
+    if (!outbox.value.length) return
+    for (const msg of items) {
+      if (msg.senderId?._id === user.user?._id) confirmMessage(id, msg.clientMessageId)
     }
   }
 
-  // 初始化在线用户集合
-  function setInitialOnline(userIds: string[]) {
-    onlineUserIds.value = new Set(userIds)
+  // 老页游标只在上翻时移动。重连使用独立的新消息游标，跨越多页时逐页补齐。
+  function syncThread(id: string) {
+    const owner = generation
+    const thread = threadFor(id)
+    return singleFlight('sync:' + id, async () => {
+      thread.syncing = true
+      thread.error = ''
+      try {
+        let lastGap: string | undefined
+        do {
+          thread.stale = false
+          if (!conversationsMap.has(id)) await refreshOne(id)
+          if (owner !== generation) return
+          let after = thread.loaded ? thread.latestCursor : null
+          do {
+            const page = await getMessages(id, undefined, after || undefined)
+            if (owner !== generation) return
+            mergeHistory(id, thread, page.messages)
+            if (!after) thread.nextCursor = page.nextCursor
+            if (page.latestCursor) {
+              thread.latestCursor = page.latestCursor
+              thread.latestId = page.messages[page.messages.length - 1]?._id ?? null
+            }
+            after = after ? page.nextCursor : null
+          } while (after)
+          thread.loaded = true
+          const tail = thread.messages[thread.messages.length - 1]
+          const conv = conversationsMap.get(id)
+          const gap = missingLatest(thread, conv) ? conv?.lastMessageId : tail?._id
+          if (gap && gap !== thread.latestId) {
+            if (lastGap === gap) throw Error('未能补齐历史')
+            lastGap = gap
+            thread.stale = true
+          }
+        } while (thread.stale && connection.value === 'ready')
+      } catch {
+        thread.stale = true
+        thread.error = '消息加载失败，请重试'
+      } finally {
+        thread.syncing = false
+      }
+    })
   }
-  // 单个用户上下线事件
-  function updatePresence(userId: string, status: 'online' | 'offline') {
-    if (status === 'online') {
-      onlineUserIds.value.add(userId)
-    } else if (status === 'offline') {
-      onlineUserIds.value.delete(userId)
+
+  async function selectConversation(id: string | null) {
+    currentConversationId.value = id
+    if (!id) return
+    const thread = threadFor(id)
+    if (!thread.loaded || thread.stale || thread.syncing || thread.error) await syncThread(id)
+  }
+
+  async function loadMoreMessages(id: string) {
+    const thread = threadFor(id)
+    if (!thread.nextCursor || thread.loadingOlder || thread.syncing) return
+    const owner = generation
+    thread.loadingOlder = true
+    thread.olderError = ''
+    try {
+      const page = await getMessages(id, thread.nextCursor)
+      if (owner !== generation) return
+      mergeHistory(id, thread, page.messages)
+      thread.nextCursor = page.nextCursor
+    } catch {
+      thread.olderError = '更早消息加载失败'
+    } finally {
+      thread.loadingOlder = false
     }
-    // 触发响应式
-    onlineUserIds.value = new Set(onlineUserIds.value)
+  }
+
+  function disconnected() {
+    connection.value = 'offline'
+    onlineUserIds.value.clear()
+    for (const thread of threads.values()) thread.stale = true
+  }
+  async function connected() {
+    const owner = generation
+    const recovering = connection.value !== 'connecting'
+    connection.value = 'ready'
+    // 连接断开时即使 HTTP 仍能加载历史，握手成功之前也可能再次漏收。
+    if (recovering) for (const item of threads.values()) item.stale = true
+    const active = currentConversationId.value
+    const thread = active ? threads.get(active) : null
+    if (active && thread?.stale) void syncThread(active)
+    // 握手之前发出的 HTTP 快照可能已过期。以加入个人房间后的快照核对分页和消息位置。
+    const pending = pendingRequests.get('inbox')
+    if (pending) await pending
+    if (generation === owner && connection.value === 'ready') await fetchConversations()
+  }
+
+  function appendIncomingMessage(event: ChatEvent) {
+    const { message: msg, conversationId: id, previousMessageId, cursor, lastMessageSnippet } = event
+    const thread = threadFor(id)
+    const mine = msg.senderId?._id === user.user?._id
+    if (mine) confirmMessage(id, msg.clientMessageId)
+    const conv = conversationsMap.get(id)
+    if (thread.messages.some((m) => m._id === msg._id)) {
+      // 拉取历史可能抢先合入消息，仍需校准尚未前进的收件箱快照。
+      if (!conv || comparePosition(msg.createdAt, msg._id, conv.lastMessageAt, conv.lastMessageId) > 0)
+        void refreshOne(id).catch(() => fetchConversations())
+      return
+    }
+    const gap = Boolean(previousMessageId && thread.latestId !== previousMessageId)
+    if (thread.loaded && !thread.syncing && !thread.stale) {
+      if (gap) {
+        thread.stale = true
+        if (currentConversationId.value === id) void syncThread(id)
+      } else if (!thread.latestId || previousMessageId === thread.latestId) {
+        thread.latestCursor = cursor
+        thread.latestId = msg._id
+      }
+    }
+    mergeMessages(thread, [msg])
+    if (!thread.loaded && thread.messages.length > 30) thread.messages = thread.messages.slice(-30)
+    if (!conv || (previousMessageId && previousMessageId !== conv.lastMessageId && conv.lastMessageId !== msg._id)) {
+      void refreshOne(id).catch(() => fetchConversations())
+      return
+    }
+    if (
+      conv.lastMessageId === msg._id ||
+      (conv.lastMessageId && comparePosition(msg.createdAt, msg._id, conv.lastMessageAt, conv.lastMessageId) <= 0)
+    )
+      return
+    conv.lastMessageId = msg._id
+    conv.lastMessageAt = msg.createdAt
+    conv.lastMessageSnippet = lastMessageSnippet
+    if (!mine && comparePosition(msg.createdAt, msg._id, conv.lastReadAt, conv.lastReadMessageId) > 0) {
+      conv.firstUnreadId ??= msg._id
+      conv.unreadCount = Math.min(100, conv.unreadCount + 1)
+    }
+  }
+
+  async function markRead(id: string, messageId: string) {
+    const socket = getSocket()
+    const thread = threads.get(id)
+    const conv = conversationsMap.get(id)
+    if (
+      id !== currentConversationId.value ||
+      !socket?.connected ||
+      connection.value !== 'ready' ||
+      !thread?.loaded ||
+      thread.stale ||
+      thread.syncing ||
+      thread.error ||
+      !conv?.firstUnreadId
+    )
+      return
+    const first = thread.messages.findIndex((m) => m._id === conv.firstUnreadId)
+    const end = thread.messages.findIndex((m) => m._id === messageId)
+    if (first < 0 || end < first || thread.messages[end]?.senderId?._id === user.user?._id) return
+    const owner = generation
+    await singleFlight('read:' + id, async () => {
+      try {
+        const ack = await socket.timeout(6000).emitWithAck('markRead', { conversationId: id, messageId })
+        if (owner === generation && ack?.ok) applyConversation(ack.conversation)
+      } catch {
+        // 未确认时保持未读，下一次可见或重连后再同步。
+      }
+    })
+  }
+
+  async function deliver(clientMessageId: string) {
+    const item = outbox.value.find((m) => m.clientMessageId === clientMessageId)
+    const socket = getSocket()
+    if (!item || !socket?.connected || connection.value !== 'ready') return
+    const owner = generation
+    item.status = 'sending'
+    item.error = ''
+    local.save()
+    try {
+      const result = await socket.timeout(10000).emitWithAck('sendMessage', {
+        conversationId: item.conversationId,
+        content: item.content,
+        clientMessageId,
+      })
+      if (owner !== generation) return
+      if (result?.ok) {
+        appendIncomingMessage(result)
+        return
+      }
+      item.status = result?.code >= 500 ? 'unconfirmed' : 'failed'
+      item.error = result?.message || '发送失败'
+    } catch {
+      item.status = 'unconfirmed'
+      item.error = '暂未确认'
+    } finally {
+      if (owner === generation) local.save()
+    }
+  }
+
+  function handleSendMessage(id: string, raw: string) {
+    const content = raw.trim()
+    if (!content || content.length > 5000 || !id || currentConversationId.value !== id || !conversationsMap.has(id))
+      return false
+    if (connection.value !== 'ready' || !getSocket()?.connected) return false
+    const key = local.queueMessage(id, content)
+    void deliver(key)
+    return true
+  }
+
+  function retryMessage(id: string, clientMessageId: string) {
+    const item = outbox.value.find((m) => m.conversationId === id && m.clientMessageId === clientMessageId)
+    if (item && item.status !== 'sending' && currentConversationId.value === id) void deliver(clientMessageId)
   }
 
   return {
-    // State
-    hasMoreMap,
-    isLoadingMoreMessages,
     conversationsMap,
-    messagesMap,
+    threads,
     currentConversationId,
-    isLoadingConversations,
-    isLoadingMessages,
-    isSendingMessage,
-    onlineUserIds,
-    // 内部标记（如需调试可观察）
-    historyLoadedMap,
-    // Getters
-    conversationList,
     currentConversation,
-    currentMessages,
-    // Actions
-    createConversation,
-    addNewConversation,
-    fetchConversations,
-    loadMoreMessages,
-    selectConversation,
-    fetchMessages,
+    currentThread,
+    conversationList,
+    connection,
+    onlineUserIds,
+    unreadCount,
+    unreadLabel,
+    isLoadingConversations,
+    listError,
+    listCursor,
+    listLoaded,
+    drafts,
+    outbox,
+    setDraft,
+    confirmMessage,
     handleSendMessage,
+    retryMessage,
+    markRead,
+    applyConversation,
     appendIncomingMessage,
-    updateConversationMeta,
-    setInitialOnline,
+    fetchConversations,
+    selectConversation,
+    syncThread,
+    loadMoreMessages,
+    createConversation,
     updatePresence,
+    connected,
+    disconnected,
   }
 })
-
-export default useChatStore

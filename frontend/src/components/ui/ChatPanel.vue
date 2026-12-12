@@ -26,7 +26,7 @@
 
         <div class="flex w-full items-center justify-center text-gray-500">
           <p v-if="hasMoreMessages && isLoadingMoreMessages">加载更多消息中...</p>
-          <p v-else>没有更多消息了</p>
+          <p v-else-if="hasMoreMessages === false && normalizedMessages.length">没有更多消息了</p>
         </div>
         <MessageItem
           v-for="msg in normalizedMessages"
@@ -118,14 +118,14 @@ const normalizedMessages = computed(() => {
         avatarUrl: isSender ? userStore.user?.avatarUrl : '/warp.svg',
       }
     } else {
-      const isSender = msg.senderId._id === userStore.user?._id
+      const isSender = msg.senderId?._id === userStore.user?._id
       return {
         ...baseInfo,
         id: msg._id,
         isSender,
-        displayName: isSender ? userStore.user?.displayName : msg.senderId.displayName,
-        username: isSender ? userStore.user?.username : msg.senderId.username,
-        avatarUrl: isSender ? userStore.user?.avatarUrl : msg.senderId.avatarUrl,
+        displayName: isSender ? userStore.user?.displayName : msg.senderId?.displayName,
+        username: isSender ? userStore.user?.username : msg.senderId?.username,
+        avatarUrl: isSender ? userStore.user?.avatarUrl : msg.senderId?.avatarUrl,
       }
     }
   })

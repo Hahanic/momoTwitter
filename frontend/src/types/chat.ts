@@ -1,30 +1,57 @@
+export interface ChatUser {
+  _id: string
+  username: string
+  displayName?: string
+  avatarUrl?: string
+}
+
 export interface Conversation {
   _id: string
   isGroup: boolean
+  memberCount: number
   lastMessageSnippet: string
   lastMessageAt: string
+  lastMessageId?: string
   unreadCount: number
+  firstUnreadId?: string
+  lastReadAt: string
+  lastReadMessageId?: string
   isSticky: boolean
   isMuted: boolean
+  peerNickname?: string
   displayName: string
-  displayAvatar: string
+  displayAvatar?: string
   username: string
-  peerId: string
+  peerId: string | null
+  peerOnline?: boolean
 }
 
 export interface ChatMessage {
   _id: string
+  clientMessageId?: string
   conversationId: string
-  senderId: {
-    _id: string
-    displayName: string
-    username: string
-    avatarUrl: string
-  }
+  senderId: ChatUser | null
   content: string
-  media: Array<{ type: string; url: string }>
+  media?: Array<{ type: string; url: string }>
   createdAt: string
   updatedAt: string
+}
+
+export interface ChatEvent {
+  conversationId: string
+  message: ChatMessage
+  cursor: string
+  previousMessageId: string | null
+  lastMessageSnippet: string
+}
+
+export interface OutgoingMessage {
+  clientMessageId: string
+  conversationId: string
+  content: string
+  createdAt: string
+  status: 'sending' | 'unconfirmed' | 'failed'
+  error?: string
 }
 
 export interface CreatePrivateChatPayload {
@@ -36,33 +63,29 @@ export interface CreateGroupChatPayload {
   isGroup: true
   groupName: string
   groupAvatar?: string
-  participantIds: Array<{ userId: string }>
+  participantIds: string[]
 }
 
-export interface SendMessagePayload {
-  content?: string
-  media?: Array<{ type: string; url: string }>
-}
-
-export interface CreateConversationResponse {
+export interface ConversationResponse {
   message: string
-  conversation: {
-    _id: string
-    isGroup: boolean
-    participants: Array<{
-      userId: string
-      role: 'admin' | 'member' | 'owner'
-      isMuted: boolean
-      isSticky: boolean
-      joinAt: string
-      lastReadAt: string
-    }>
-    lastMessageSnippet: string
-    lastMessageAt: string
-    createdAt: number
-    updatedAt: string
-    displayName: string
-    displayAvatar: string
-    username: string
-  }
+  conversation: Conversation
+}
+
+export interface MessagePage {
+  messages: ChatMessage[]
+  nextCursor: string | null
+  latestCursor: string | null
+}
+
+export interface ChatThread {
+  messages: ChatMessage[]
+  loaded: boolean
+  syncing: boolean
+  stale: boolean
+  loadingOlder: boolean
+  error: string
+  olderError: string
+  nextCursor: string | null
+  latestCursor: string | null
+  latestId: string | null
 }

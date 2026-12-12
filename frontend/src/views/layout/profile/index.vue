@@ -50,6 +50,8 @@
             <button
               @click="openPrivateChat"
               v-if="!isSelf"
+              aria-label="发私信"
+              :disabled="creatingChat"
               class="rounded-full p-2 transition-all hover:bg-gray-100 dark:hover:bg-gray-800"
             >
               <Mail :size="20" />
@@ -157,6 +159,7 @@ import MainContainer from '@/components/layout/ScrollContainer.vue'
 import StickyAside from '@/components/layout/StickyAside.vue'
 import StickyHead from '@/components/layout/StickyHead.vue'
 import SearchInput from '@/components/ui/SearchInput.vue'
+import { useMessage } from '@/composables/useMessage'
 import { useUserStore, useWindowStore, useChatStore } from '@/stores'
 import useUserPostStore from '@/stores/useUserPostStore'
 
@@ -169,6 +172,7 @@ const windowStore = useWindowStore()
 const { currentUserProfile, isSelf, isLoading } = storeToRefs(userStore)
 
 const chatStore = useChatStore()
+const feedback = useMessage()
 const creatingChat = ref(false)
 
 // 三个子路由
@@ -195,15 +199,22 @@ async function fetchProfile(username?: string) {
 
 // 创建对话并跳转
 async function openPrivateChat() {
-  if (!currentUserProfile.value || creatingChat.value) return
+  if (!currentUserProfile.value || currentUserProfile.value.username !== route.params.username || creatingChat.value)
+    return
+  if (!userStore.isAuthenticated) {
+    await router.push({ path: route.path, query: { ...route.query, modal: 'login' } })
+    return
+  }
+  const target = currentUserProfile.value._id
+  const path = route.path
   try {
     creatingChat.value = true
     // 确保会话存在（获取或创建），得到会话ID
-    const convId = await chatStore.createConversation({ isGroup: false, recipientId: currentUserProfile.value._id })
+    const convId = await chatStore.createConversation({ isGroup: false, recipientId: target })
     // 跳转到 messages/:id
-    await router.push(`/messages/${convId}`)
-  } catch (e) {
-    console.error('打开私信失败', e)
+    if (path === route.path && currentUserProfile.value?._id === target) await router.push(`/messages/${convId}`)
+  } catch {
+    feedback.error('打开私信失败，请重试')
   } finally {
     creatingChat.value = false
   }

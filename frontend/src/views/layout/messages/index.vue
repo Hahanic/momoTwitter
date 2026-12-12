@@ -1,257 +1,238 @@
 <template>
   <main
-    v-show="isLargeScreen || !isChildRouteActive || (!isMobile && !isChildRouteActive)"
-    :class="{
-      'w-[15rem] lg:w-[25rem]': isLargeScreen,
-      'w-[38rem]': !isLargeScreen && !isMobile,
-      'dark:border-borderDark border-borderWhite border-x-1': !isMobile,
-      'w-[100vw]': isMobile,
-    }"
-    class="sticky top-0 h-[100dvh] transition-all"
+    class="chat-shell border-borderWhite dark:border-borderDark flex h-[100dvh] min-w-0 overflow-hidden bg-white text-[#0f1419] sm:border-x dark:bg-black dark:text-[#e7e9ea]"
   >
-    <div class="flex h-full w-full flex-col">
-      <Scrollbar class="flex-1" :visibility="'hidden'" :maxHeight="'100dvh'">
-        <div class="sticky top-0 z-10 flex w-full items-center px-2 py-3 dark:bg-black">
-          <RouterLink v-if="isMobile" to="/" class="mr-3"><ArrowLeft :size="24" /> </RouterLink>
-          <p class="pl-2 text-[1.1rem]">对话列表</p>
-        </div>
-        <ul v-if="!isLoadingConversations && conversationList.length">
-          <li v-for="conversation in conversationList" :key="conversation._id" class="w-full">
-            <button
-              @click="router.push(`/messages/${conversation._id}`)"
-              class="conversation-wrapper flex w-full items-center justify-between p-3 transition-all hover:bg-[#f7f9f9] dark:hover:bg-[#16181c]"
-              :class="{
-                'active-conversation bg-[#f7f9f9] dark:bg-[#16181c]': conversation._id === currentConversationId,
-              }"
-            >
-              <div class="relative flex w-full items-center">
-                <!-- 对应用户的在线状态: 仅私聊且对方在线才显示 -->
-                <div
-                  v-if="!conversation.isGroup && conversation.peerId && onlineUserIdsSet.has(conversation.peerId)"
-                  class="absolute bottom-0 left-10 z-10 h-2 w-2 rounded-full bg-blue-500"
-                ></div>
-                <!-- 消息未读数 -->
-                <span
-                  v-if="conversation.unreadCount > 0"
-                  class="absolute right-0 bottom-[50%] z-10 translate-y-[50%] rounded-full bg-blue-500/80 px-2 py-1 text-xs text-white"
-                >
-                  {{ conversation.unreadCount >= 100 ? '99+' : conversation.unreadCount }}
-                </span>
-                <Avatar
-                  class="h-12 w-12 flex-shrink-0"
-                  :src="conversation.displayAvatar"
-                  :username="conversation.username || conversation.displayName"
-                  :event="!conversation.isGroup"
-                />
-                <div class="flex flex-1 flex-col pl-3 text-left">
-                  <div class="flex items-start space-x-2 md:flex-col lg:flex-row">
-                    <p class="wrap-anywhere">{{ conversation.displayName }}</p>
-                    <span class="text-[0.9rem] text-gray-500">{{ formatDate(conversation.lastMessageAt) }}</span>
-                  </div>
-                  <p class="mt-1 line-clamp-1 text-sm">
-                    {{ conversation.lastMessageSnippet || '暂无消息' }}
-                  </p>
-                </div>
-              </div>
-            </button>
-          </li>
-        </ul>
-        <div v-else-if="isLoadingConversations" class="flex h-full w-full justify-center p-3">
-          <div class="flex">
-            <div class="text-sm text-gray-500">加载对话中...</div>
-          </div>
-        </div>
-        <div class="h-10"></div>
-      </Scrollbar>
+    <div v-if="!user.isAuthenticated" class="m-auto flex max-w-xs flex-col items-center p-5 text-center">
+      <Mail :size="36" class="text-[#1d9bf0]" />
+      <h1 class="mt-4 text-2xl font-extrabold">登录后查看私信</h1>
+      <button
+        class="mt-5 rounded-full bg-[#0877c3] px-6 py-3 font-bold text-white"
+        @click="router.push({ path: route.path, query: { ...route.query, modal: 'login' } })"
+      >
+        登录
+      </button>
+      <RouterLink to="/home" class="mt-4 text-sm text-gray-500">返回首页</RouterLink>
     </div>
-  </main>
-
-  <aside
-    v-show="isLargeScreen || isChildRouteActive"
-    :class="{
-      'w-[39.75rem]': isLargeScreen,
-      'w-[38rem]': !isLargeScreen && !isMobile && isChildRouteActive,
-      'w-[100vw]': isMobile && isChildRouteActive,
-      'dark:border-borderDark border-borderWhite border-r-1': !isMobile,
-    }"
-  >
-    <div class="h-full w-full" v-if="!isChildRouteActive">
-      <div class="flex h-full w-full flex-col items-center justify-center text-start">
-        <div class="space-y-3">
-          <p class="text-3xl font-bold">选择一条私信</p>
-          <p class="text-gray-500">从现有对话中选择，开始新的对话，或者只是继续浏览。</p>
-          <button class="rounded-3xl bg-blue-400 px-4 py-2 text-[1.2rem] font-bold transition-colors hover:bg-blue-500">
-            <span>新私信</span>
+    <template v-else>
+      <div
+        v-show="isLargeScreen || !id"
+        class="border-borderWhite dark:border-borderDark flex min-w-0 flex-col md:w-[36%] md:shrink-0 md:border-r"
+        :class="{ 'w-full': !isLargeScreen }"
+      >
+        <ConversationList
+          class="min-h-0 flex-1"
+          :isMobile="isMobile"
+          :activeId="id"
+          :groupOnly="groupOnly"
+          @open="open"
+          @compose="picking = true"
+        />
+        <button
+          v-if="chat.connection !== 'ready' && !id"
+          class="bg-[#eff3f4] p-3 text-sm dark:bg-[#202327]"
+          @click="reconnectSocket"
+        >
+          {{ connectionLabel }}
+        </button>
+      </div>
+      <div v-if="isLargeScreen && !id" class="flex flex-1 flex-col items-center justify-center px-8">
+        <div class="max-w-xs">
+          <h2 class="text-3xl font-extrabold">{{ groupOnly ? '群聊' : '选择一条私信' }}</h2>
+          <p class="mt-2 text-[15px] leading-6 text-[#536471] dark:text-[#8b98a5]">
+            {{ groupOnly ? '选择已有群聊，或者邀请好友创建新群。' : '从左侧选择对话，或发一条新私信。' }}
+          </p>
+          <button
+            class="mt-6 flex items-center gap-2 rounded-full bg-[#0877c3] px-6 py-3 font-bold text-white transition-colors hover:bg-[#0864a3]"
+            @click="picking = true"
+          >
+            <SquarePen :size="18" />{{ groupOnly ? '新建群聊' : '新私信' }}
           </button>
         </div>
       </div>
-    </div>
-
-    <div class="flex min-h-screen flex-col" v-else>
-      <nav class="sticky top-0 z-10 w-full">
-        <div
-          class="border-borderWhite dark:border-borderDark flex h-full w-full items-center justify-center border-b-1"
+      <section v-else-if="id" :key="id" class="flex h-full min-w-0 flex-1 flex-col">
+        <header
+          class="border-borderWhite dark:border-borderDark flex h-[68px] shrink-0 items-center gap-3 border-b px-3"
         >
-          <div class="flex h-[3.2rem] w-full justify-start bg-white dark:bg-black">
-            <div class="flex items-center justify-center">
-              <button
-                @click="router.back()"
-                class="rounded-full p-2 transition-all hover:bg-gray-100 dark:hover:bg-gray-800"
-              >
-                <ArrowLeft :size="24" />
-              </button>
-              <div class="ml-5 text-xl font-bold">
-                <p></p>
-              </div>
+          <button
+            class="grid size-9 shrink-0 place-items-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+            aria-label="返回对话列表"
+            @click="backToList"
+          >
+            <ArrowLeft :size="21" />
+          </button>
+          <template v-if="conv">
+            <div
+              v-if="conv.isGroup && !conv.displayAvatar"
+              class="grid size-10 shrink-0 place-items-center rounded-full bg-sky-100 text-sky-600 dark:bg-sky-950 dark:text-sky-400"
+            >
+              <UsersRound :size="21" />
             </div>
-          </div>
+            <img
+              v-else
+              :src="conv.displayAvatar || '/cat.svg'"
+              class="size-10 shrink-0 rounded-full object-cover"
+              alt=""
+            />
+            <div class="min-w-0 flex-1">
+              <h2 class="truncate text-base font-extrabold">{{ conv.displayName }}</h2>
+              <p class="flex items-center gap-2 text-xs text-[#536471] dark:text-[#8b98a5]">
+                <span v-if="conv.isGroup">{{ conv.memberCount }} 位成员</span>
+                <RouterLink v-else-if="conv.username" class="truncate hover:underline" :to="'/profile/' + conv.username"
+                  >@{{ conv.username }}</RouterLink
+                >
+                <span v-if="conv.peerId && chat.onlineUserIds.has(conv.peerId)" class="flex shrink-0 items-center gap-1"
+                  ><span class="size-2 rounded-full bg-[#16b57d]"></span>在线</span
+                >
+              </p>
+            </div>
+            <button
+              type="button"
+              class="grid size-10 shrink-0 place-items-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+              aria-label="会话设置"
+              title="会话设置"
+              @click="settings = true"
+            >
+              <Settings2 :size="20" />
+            </button>
+          </template>
+          <h2 v-else class="font-bold">私信</h2>
+        </header>
+        <div
+          v-if="chat.connection !== 'ready'"
+          role="status"
+          class="flex flex-wrap items-center justify-center gap-2 bg-amber-50 p-2 text-center text-sm text-amber-900 dark:bg-amber-950/60 dark:text-amber-200"
+        >
+          <WifiOff v-if="chat.connection !== 'connecting'" :size="16" />
+          {{ connectionLabel }}
+          <button v-if="chat.connection !== 'connecting'" class="font-semibold underline" @click="reconnectSocket">
+            重新连接
+          </button>
         </div>
-      </nav>
-      <ChatPanel
-        :currentConversationId="currentConversationId"
-        :messages="currentMessages"
-        :isLoadingMessages="isLoadingMessages"
-        :isLoadingMoreMessages="isLoadingMoreMessages"
-        :hasMoreMessages="hasMore"
-        @loadMore="loadMore"
+        <template v-if="conv">
+          <ChatTimeline
+            ref="timeline"
+            :id="id"
+            :conversation="conv"
+            :paused="picking || settings || !!route.query.modal"
+          />
+          <ChatComposer :id="id" :recipient="conv.displayName" @sent="timeline?.sent()" />
+          <ChatSettings v-if="settings" :conversation="conv" @close="settings = false" />
+        </template>
+        <div v-else-if="chat.threads.get(id)?.error" class="m-auto px-5 text-center" role="alert">
+          <p>暂时无法打开这个对话</p>
+          <button type="button" class="mt-3 text-[#1d9bf0]" @click="chat.syncThread(id)">重试</button>
+        </div>
+        <LoaderCircle v-else class="m-auto animate-spin text-[#1d9bf0]" aria-label="加载中" />
+      </section>
+      <ConversationPicker
+        v-if="picking"
+        :key="user.user?._id"
+        :initialGroup="groupOnly"
+        @close="picking = false"
+        @open="open"
       />
-      <!-- 输入区域 -->
-      <MessageInput
-        v-model="inputMessage"
-        :placeholder="'输入消息...'"
-        :disabled="isSendingMessage"
-        :isLoading="isSendingMessage"
-        @send="sendMessage"
-      />
-    </div>
-  </aside>
+    </template>
+  </main>
 </template>
 
 <script setup lang="ts">
-import { ArrowLeft } from 'lucide-vue-next'
+import { ArrowLeft, LoaderCircle, Mail, Settings2, SquarePen, UsersRound, WifiOff } from 'lucide-vue-next'
 import { storeToRefs } from 'pinia'
-import { computed, onActivated, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import Scrollbar from '@/components/common/Scrollbar.vue'
-import Avatar from '@/components/ui/Avatar.vue'
-import ChatPanel from '@/components/ui/ChatPanel.vue'
-import MessageInput from '@/components/ui/MessageInput.vue'
-import { useChatStore } from '@/stores'
-import useWindowStore from '@/stores/useWindowStore'
-import { formatDate } from '@/utils'
+import ChatComposer from '@/components/chat/ChatComposer.vue'
+import ChatSettings from '@/components/chat/ChatSettings.vue'
+import ChatTimeline from '@/components/chat/ChatTimeline.vue'
+import ConversationList from '@/components/chat/ConversationList.vue'
+import ConversationPicker from '@/components/chat/ConversationPicker.vue'
+import { reconnectSocket } from '@/socket'
+import { useChatStore, useWindowStore, useUserStore } from '@/stores'
 
-const route = useRoute()
+const chat = useChatStore()
+const user = useUserStore()
+const { isMobile, isLargeScreen } = storeToRefs(useWindowStore())
 const router = useRouter()
-const windowStore = useWindowStore()
-const chatStore = useChatStore()
+const route = useRoute()
+const active = ref(false)
+const picking = ref(false)
+const settings = ref(false)
+const timeline = ref<InstanceType<typeof ChatTimeline>>()
+const id = computed(() => (route.name === 'Messages' && typeof route.params.id === 'string' ? route.params.id : ''))
+const conv = computed(() => chat.conversationsMap.get(id.value))
+const groupOnly = computed(() => route.query.filter === 'groups')
+const connectionLabel = computed(() =>
+  chat.connection === 'connecting'
+    ? '正在连接聊天服务…'
+    : chat.connection === 'auth-error'
+      ? '登录状态已过期，点击重连'
+      : '连接已断开，草稿已保留'
+)
 
-const { isMobile, isLargeScreen } = storeToRefs(windowStore)
-const {
-  currentConversationId,
-  conversationList,
-  currentMessages,
-  isLoadingConversations,
-  isLoadingMessages,
-  isSendingMessage,
-  isLoadingMoreMessages,
-  hasMoreMap,
-  onlineUserIds,
-} = storeToRefs(chatStore)
-
-const onlineUserIdsSet = computed(() => onlineUserIds.value)
-
-const inputMessage = ref('')
-
-const isChildRouteActive = computed(() => {
-  return route.path.startsWith('/messages/') && route.path !== '/messages'
-})
-
-const sendMessage = async (message: string) => {
-  if (!message.trim() || !currentConversationId.value) return
-  await chatStore.handleSendMessage({ content: message.trim() })
-  inputMessage.value = ''
-  window.scrollTo({
-    top: document.documentElement.scrollHeight,
-    behavior: 'auto',
-  })
+function open(target: string) {
+  picking.value = false
+  const keep = groupOnly.value && chat.conversationsMap.get(target)?.isGroup
+  void router.push({ name: 'Messages', params: { id: target }, query: keep ? { filter: 'groups' } : {} })
+}
+function backToList() {
+  void router.replace({ path: '/messages', query: route.query.filter ? { filter: route.query.filter } : {} })
 }
 
-const hasMore = computed(() => {
-  if (!currentConversationId.value) return false
-  const v = hasMoreMap.value.get(currentConversationId.value)
-  return v !== false // 未定义视为还有更多
+watch(
+  [active, id, () => user.user?._id],
+  ([visible, selected, account]) => {
+    if (!visible || !account || route.name !== 'Messages') return
+    settings.value = false
+    void chat.selectConversation(selected || null)
+  },
+  { flush: 'sync' }
+)
+
+// 正常由首次握手载入列表。实时服务响应较慢或断开时，历史仍可走 HTTP 打开。
+watch([active, () => user.isAuthenticated, () => chat.connection], ([visible, signedIn, state], _, cleanup) => {
+  if (!visible || !signedIn || chat.listLoaded || chat.isLoadingConversations) return
+  if (state !== 'connecting') {
+    void chat.fetchConversations()
+    return
+  }
+  const fallback = setTimeout(() => {
+    if (!chat.listLoaded) void chat.fetchConversations()
+  }, 800)
+  cleanup(() => clearTimeout(fallback))
 })
 
-const loadMore = () => {
-  if (currentConversationId.value) {
-    chatStore.loadMoreMessages(currentConversationId.value)
-  }
+function activate() {
+  active.value = true
 }
-
-// 获取对话列表 如果带有 id 则获取消息
-onMounted(async () => {
-  try {
-    await chatStore.fetchConversations()
-    const conversationId = route.params.id as string
-    if (conversationId && conversationList.value.some((conv) => conv._id === conversationId)) {
-      currentConversationId.value = conversationId
-      await chatStore.fetchMessages(conversationId)
-    } else if (conversationId) {
-      router.replace('/messages')
-    }
-  } catch (error) {
-    console.error('获取对话列表失败:', error)
-  }
-  window.scrollTo({
-    top: document.documentElement.scrollHeight,
-    behavior: 'auto',
-  })
-})
-
-let unwatchId: (() => void) | null = null
-onActivated(async () => {
-  // 监听 route 变化
-  unwatchId = watch(
-    () => route.params.id,
-    async (newVal) => {
-      if (newVal) {
-        currentConversationId.value = newVal as string | null
-        await chatStore.selectConversation(currentConversationId.value)
-        window.scrollTo({
-          top: document.documentElement.scrollHeight,
-          behavior: 'auto',
-        })
-      } else {
-        currentConversationId.value = null
-      }
-    },
-    { immediate: true }
-  )
-})
-
-onDeactivated(() => {
-  unwatchId && unwatchId()
-})
+function deactivate() {
+  active.value = false
+  picking.value = false
+  settings.value = false
+  void chat.selectConversation(null)
+}
+onMounted(activate)
+onActivated(activate)
+onDeactivated(deactivate)
+onBeforeUnmount(deactivate)
 </script>
 
 <style scoped>
-.conversation-wrapper {
-  position: relative;
+.chat-shell {
+  width: 100%;
 }
-.conversation-wrapper::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  right: 0;
-  height: 100%;
-  width: 2px;
-  background-color: #1d9bf0;
-  border-radius: 9999px;
-  transform: scaleY(0);
-  transition: transform 0.3s ease;
+@media (min-width: 700px) {
+  .chat-shell {
+    width: min(38rem, calc(100vw - 6.5rem));
+  }
 }
-.active-conversation.conversation-wrapper::after {
-  transform: scaleY(1);
+@media (min-width: 970px) {
+  .chat-shell {
+    width: min(65rem, calc(100vw - 6.5rem));
+  }
+}
+@media (min-width: 1320px) {
+  .chat-shell {
+    width: min(65rem, calc(100vw - 18.5rem));
+  }
 }
 </style>

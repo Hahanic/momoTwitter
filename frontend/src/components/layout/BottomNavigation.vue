@@ -5,10 +5,17 @@
         v-for="item in mobileMenuItems"
         :key="item.href"
         :to="item.href"
-        class="flex flex-col items-center justify-center px-3 py-4 text-gray-600 transition-colors hover:text-amber-950 dark:text-gray-400 dark:hover:text-white"
+        :aria-label="item.href === '/messages' && chat.unreadLabel ? item.label + '，' + chat.unreadLabel : item.label"
+        class="relative flex flex-col items-center justify-center px-3 py-4 text-gray-600 transition-colors hover:text-amber-950 dark:text-gray-400 dark:hover:text-white"
         active-class="text-amber-950 dark:text-white"
       >
         <component :is="item.icon" :size="24" />
+        <span
+          v-if="item.href === '/messages' && chat.unreadCount"
+          class="absolute top-1 right-0 min-w-5 rounded-full bg-[#0877c3] px-1 text-center text-xs leading-5 font-bold text-white"
+        >
+          {{ chat.unreadCount >= 100 ? '99+' : chat.unreadCount }}
+        </span>
         <!-- <span class="mt-1 text-xs">{{ item.label }}</span> -->
       </RouterLink>
       <button
@@ -25,8 +32,11 @@
 import { HomeIcon, Search, Bell, Mail, Users2, Send } from 'lucide-vue-next'
 import { useRoute, useRouter } from 'vue-router'
 
+import { useChatStore } from '@/stores'
+
 const route = useRoute()
 const router = useRouter()
+const chat = useChatStore()
 
 // 移动端显示的主要菜单项
 const mobileMenuItems = [

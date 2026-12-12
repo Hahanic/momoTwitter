@@ -35,9 +35,8 @@ export const verifyRefreshToken = (token) => {
     const decoded = jwt.verify(token, process.env.JWT_SECRET)
     return decoded.sessionId
   } catch (error) {
-    if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError') {
-      throw new Error('RefreshToken已过期或无效，请重新登陆')
-    }
+    // 由刷新接口按会话失效返回 401，避免客户端把过期误判成临时服务故障。
+    if (['JsonWebTokenError', 'TokenExpiredError', 'NotBeforeError'].includes(error.name)) return null
     throw error
   }
 }

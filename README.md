@@ -44,10 +44,11 @@
 - 会话追踪：记录设备与 UA 信息（IP、浏览器、OS、设备类型）
 
 ### 即时通讯 & 实时能力
-- Socket.IO 多设备在线管理（同一用户多个 socket 合并）
-- 在线状态广播（presence:init / presence）与私聊房间自动加入
-- 新消息推送、未读消息数聚合、会话元信息更新（最后消息时间/摘要）
-- 新私聊创建时双方实时加入房间 & 初始化未读数
+- 在 `/messages` 搜索昵称或用户名发起私信，也可以从个人主页进入。群聊包含创建者共 3 至 50 人，`/groups` 打开群聊筛选。
+- 支持 1 至 5000 个字符的文字消息。桌面端 Enter 发送，Shift+Enter 换行。手机使用发送按钮。私信暂不支持附件。
+- 单聊首次发送前，仅主动打开的一方可见空会话。草稿和待确认消息按账号、会话隔离，保存在当前标签页的 `sessionStorage`，退出或切号时清除。
+- 断开连接时保留输入，重连按游标补齐。未确认的消息可用原标识重试。发送勾号只表示服务端已保存，未读位置只同步给本人。
+- 可设置置顶、免打扰和私聊备注。导航角标排除免打扰会话，每个会话最多统计到 100，界面显示 `99+`。
 
 ### AI & 增强体验
 - 帖子翻译：保留表情、@用户名、#话题、URL，不做不适当改写
@@ -160,6 +161,9 @@ npm run dev
 # 离线测试后端 AI 功能，无需真实 API 密钥或 MongoDB
 npm test --workspace=backend
 
+# 聊天集成测试，需在 PATH 中提供 mongod。使用独立临时库、随机本机端口和模拟账号
+npm run test:chat
+
 # 仅前端构建
 npm run build
 
@@ -219,9 +223,12 @@ npm run commit
 - `POST /:postId/translate` 翻译帖子内容
 
 ### Chat (`/api/chat`)
-- `GET /` 当前用户全部会话（含未读数、对方信息、置顶/免打扰等）
-- `POST /` 创建私聊或群聊（自动双方加入房间，初始化会话）
-- `GET /:conversationId/messages` 拉取消息（游标分页）
+- `GET /?cursor=…&limit=30` 按置顶、最后消息时间和会话 ID 分页，返回 `conversations` 与 `nextCursor`。
+- `GET /unread` 获取非免打扰会话的未读数，供收件箱跨页计数。
+- `GET /recipients?q=…` 搜索其他用户，最多返回 20 条公开资料。
+- `POST /` 私聊传 `{ isGroup: false, recipientId }`，新建返回 201，复用返回 200。群聊传 `{ isGroup: true, groupName, participantIds }`，包含 2 至 49 位其他成员。
+- `GET /:conversationId` 读取当前成员的会话详情，`PATCH /:conversationId/settings` 保存 `isSticky`、`isMuted` 和私聊可选的 `peerNickname`。
+- `GET /:conversationId/messages` 按时间正序返回一页消息。用 `cursor` 取更早记录，或用 `after` 取断线后新增记录，两个方向不能混用。默认 30 条，上限 100 条。
 
 ### Bot / AI (`/api/bot`)
 - `GET /chat` 对话列表
@@ -242,25 +249,24 @@ npm run commit
 | `presence:init` | S->C | 初次连接后返回当前用户相关在线列表 |
 | `presence` | S->C | 某相关用户上下线 `{ userId, status }` |
 | `connected` | S->C | 连接成功回执（含自身 userId）|
-| `newConversation` | S->C | 收到新私聊会话（对方发起）|
-| `newMessage` | S->C | 某会话新消息到达（含消息完整体）|
-| `conversationUpdated` | S->C | 会话列表元信息更新（最后消息时间 & 摘要）|
-| `markRead` | C->S | 标记会话已读（更新 lastReadAt）|
-| `leaveConversation` | C->S | 客户端主动离开房间 |
+| `newConversation` | S->C | 新建群聊时向成员发送初始会话 |
+| `sendMessage` | C->S | 提交 `{ conversationId, content, clientMessageId }`，等待带 `ok` 的服务端确认 |
+| `newMessage` | S->C | 所有成员的在线设备收到消息、前一条消息 ID、游标及摘要，按消息 ID 合并回显和确认 |
+| `markRead` | C->S | 上报 `{ conversationId, messageId }`，只能将自己的已读位置前移至本会话收到的消息 |
+| `conversationRead` / `conversationSettings` | S->C | 只向本人各设备同步已读位置或个人偏好 |
 
-房间策略：每个会话使用其 `_id` 作为房间名；私聊创建后双方所有在线 socket 自动 `join`。多标签页（多 socket）优化：仅第一个 socket 广播上线状态。
+同一用户的在线设备加入个人房间，私聊房间用于在线状态。当前按单个 Node.js 进程部署，消息顺序和在线连接表保存在进程内。扩展到多进程前需同步房间、在线状态与会话写入顺序。
+
+升级时应同时更新前后端并确认 MongoDB 已建立模型声明的索引。私聊按排序后的两个用户 ID 生成唯一的 `privateKey`。旧私聊重新打开时为最近的一条补键，保留其余历史。消息以会话、发送人、`clientMessageId` 建立联合唯一索引。两个唯一索引都只约束带有相应字符串键的记录。
 
 ## 令牌与刷新流程
 1. 登录成功：后端生成 `AccessToken`（15m）+ `RefreshToken`（30d，HttpOnly Cookie）。
-2. 前端将 `AccessToken` 注入请求头；若响应 `401 TOKEN_EXPIRED`：
-	 - 若已有刷新进行中，将当前请求 Promise 进入 `failedQueue` 等待。
-	 - 刷新成功后：重放队列，统一使用新的 AccessToken。
-3. 刷新失败：执行登出逻辑，清空状态。
+2. HTTP 请求、恢复页面与 Socket 握手共用一次令牌刷新。遇到 `401 TOKEN_EXPIRED`，原账号的请求最多重试一次，切换账号后不再重放。
+3. 刷新接口明确拒绝会话时清理身份。网络暂时不可用时保留本地状态，恢复后可以重连。
 
 ## 游标分页模式
-- 统一使用 `createdAt` 降序 + `cursor=ISODate`（表示“加载更早”）。
-- 响应包含 `nextCursor`；前端若为空则无更多数据。
-- 避免 skip 带来的性能问题，适合时间线与消息场景。
+- 时间线以 ISO 日期作为游标。聊天接口使用包含时间和 ID 的不透明游标，避免同毫秒消息跨页遗漏。
+- `nextCursor` 为空时当前方向没有下一页。聊天记录另存 `latestCursor`，重连时传入 `after`，连续翻页直至补齐。
 
 ## 工程规范
 

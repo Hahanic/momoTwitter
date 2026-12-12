@@ -1,18 +1,47 @@
 import Conversation from '../db/model/Conversation.js'
-import Message from '../db/model/Message.js'
+import { inConversation, readThrough, saveMessage } from '../services/chatMessages.js'
+import { objectId } from '../services/chatService.js'
 import { verifyAccessToken } from '../utils/index.js'
 
-// 全局在线用户 socket 集合: userId -> Set<socketId>
-const userSockets = new Map()
+export const userSockets = new Map()
+const personalRoom = (user) => 'user:' + user
+const participantIds = (conv) => conv.participants.map((p) => String(p.userId))
+
+// 新连接和多个标签页都加入用户自己的房间，接收消息无需等待历史会话查询。
+export function notifyMembers(io, conv, event, payload) {
+  io.to(participantIds(conv).map(personalRoom)).emit(event, payload)
+}
+
+export function joinConversation(io, conv) {
+  const room = String(conv._id)
+  for (const user of participantIds(conv)) {
+    if (String(conv.hiddenFor) === user) continue
+    for (const id of userSockets.get(user) || []) {
+      const socket = io.sockets.sockets.get(id)
+      if (!socket) continue
+      socket.join(room)
+      if (!conv.isGroup && !conv.hiddenFor) {
+        socket.data.privateRooms.add(room)
+        const peer = participantIds(conv).find((other) => other !== user)
+        if (peer) socket.emit('presence', { userId: peer, status: userSockets.has(peer) ? 'online' : 'offline' })
+      }
+    }
+  }
+}
+
+function respond(socket, ack, result) {
+  if (typeof ack === 'function') ack(result)
+  else if (!result.ok) socket.emit('chatError', result)
+}
 
 export function initSocket(io) {
-  io.use(async (socket, next) => {
+  // 同一账号共享已经通知过的私聊房间。最后离开的标签页可能还在加载会话列表。
+  const privateRoomsByUser = new Map()
+  io.use((socket, next) => {
     try {
-      const token = socket.handshake.auth?.token || socket.handshake.query?.token
+      const token = socket.handshake.auth?.token
       if (!token) return next(new Error('NO_TOKEN'))
-      const userId = verifyAccessToken(token)
-      if (!userId) return next(new Error('AUTH_FAIL'))
-      socket.data.userId = userId
+      socket.data.userId = String(objectId(verifyAccessToken(token)))
       next()
     } catch {
       next(new Error('AUTH_FAIL'))
@@ -21,139 +50,84 @@ export function initSocket(io) {
 
   io.on('connection', async (socket) => {
     const userId = socket.data.userId
+    const ownRoom = personalRoom(userId)
+    const sockets = userSockets.get(userId) ?? new Set()
+    userSockets.set(userId, sockets)
+    sockets.add(socket.id)
+    socket.join(ownRoom)
+    const rooms = privateRoomsByUser.get(userId) ?? new Set()
+    privateRoomsByUser.set(userId, rooms)
+    socket.data.privateRooms = rooms
 
-    // 记录 socket
-    if (!userSockets.has(userId)) userSockets.set(userId, new Set())
-    userSockets.get(userId).add(socket.id)
-
-    // 用户连接时，加入所有会话房间
-    async function joinAll() {
-      try {
-        const convIds = await Conversation.find({ 'participants.userId': userId }).distinct('_id')
-        socket.data.convIds = convIds
-        const roomIds = convIds.map((id) => String(id))
-        if (roomIds.length > 0) socket.join(roomIds)
-        return convIds
-      } catch (error) {
-        console.error('Error joining all conversations:', error)
-      }
-    }
-
-    await joinAll()
-
-    // 如果是该用户第一个 socket，才认为真正上线（避免多标签页重复广播） 适配多设备登录
-    const isFirstConnection = userSockets.get(userId)?.size === 1
-
-    // 返回此用户相关的在线成员 userId 去重后的数组 在线用户列表
-    let initialOnlineUserIds = []
-    try {
-      const convIds = socket.data.convIds || []
-      if (convIds.length) {
-        // 仅筛选私聊会话 (isGroup: false)；群聊成员不在此初始列表中返回
-        const convs = await Conversation.find({ _id: { $in: convIds }, isGroup: false }, 'participants.userId').lean()
-        const peerSet = new Set()
-        for (const conv of convs) {
-          for (const p of conv.participants) {
-            const uid = String(p.userId)
-            if (uid === String(userId)) continue
-            if (userSockets.has(uid)) peerSet.add(uid)
-          }
-        }
-        initialOnlineUserIds = Array.from(peerSet)
-      }
-    } catch (e) {
-      console.error('presence init error', e)
-    }
-
-    // 给当前客户端发送其需要渲染的已在线用户集合
-    socket.emit('presence:init', { onlineUserIds: initialOnlineUserIds })
-
-    // 广播该用户上线给所有共同会话内其它在线成员
-    if (isFirstConnection) {
-      // 遍历该用户加入的会话，向房间除自己外广播
-      const convIds = socket.data.convIds || []
-      convIds.forEach((cid) => {
-        socket.to(String(cid)).emit('presence', { userId, status: 'online' })
-      })
-    }
-
-    socket.emit('connected', { userId })
-
-    socket.on('leaveConversation', (conversationId) => {
-      console.log(`User ${userId} leaving conversation ${conversationId}`)
-      socket.leave(conversationId)
-    })
-
-    socket.on('sendMessage', async ({ conversationId, content, media }) => {
-      if (!content && (!media || media.length === 0)) return
-      // 校验成员
-      const conv = await Conversation.findOne({
-        _id: conversationId,
-        'participants.userId': userId,
-      })
-      if (!conv) return
-
-      const msg = await Message.create({
-        conversationId,
-        senderId: userId,
-        content,
-        media,
-      })
-
-      // 更新会话摘要
-      conv.lastMessageAt = msg.createdAt
-      conv.lastMessageSnippet = content?.slice(0, 200) || (media?.length ? '[媒体]' : '')
-      // 更新 lastReadAt
-      const me = (conv.participants || []).find((p) => String(p.userId) === String(userId))
-      if (me) {
-        me.lastReadAt = msg.createdAt
-      }
-      await conv.save()
-
-      const populatedMessage = await Message.findById(msg._id)
-        .populate('senderId', 'username avatarUrl displayName')
-        .lean()
-
-      // 发给本会话所有用户
-      io.to(String(conversationId)).emit('newMessage', {
-        conversationId,
-        message: populatedMessage,
-      })
-
-      // 更新会话列表的显示信息
-      io.to(String(conversationId)).emit('conversationUpdated', {
-        conversationId,
-        lastMessageAt: conv.lastMessageAt,
-        lastMessageSnippet: conv.lastMessageSnippet,
-      })
-    })
-
-    // 消息已读
-    socket.on('markRead', async ({ conversationId }) => {
-      const now = new Date()
-      await Conversation.updateOne(
-        { _id: conversationId, 'participants.userId': userId },
-        { $set: { 'participants.$.lastReadAt': now } }
-      )
-    })
-
-    // 在线状态
+    // 必须在第一次 await 前注册，避免快速关页或立即发信时漏事件。
     socket.on('disconnect', () => {
-      const userSocketSet = userSockets.get(userId)
-      if (userSocketSet) {
-        userSocketSet.delete(socket.id)
-        const isOffline = userSocketSet.size === 0
-        if (isOffline) {
-          userSockets.delete(userId)
-          // 向所有相关会话广播离线
-          const convIds = socket.data.convIds || []
-          ;(convIds || []).forEach((cid) => {
-            socket.to(String(cid)).emit('presence', { userId, status: 'offline' })
+      sockets.delete(socket.id)
+      if (sockets.size) return
+      userSockets.delete(userId)
+      privateRoomsByUser.delete(userId)
+      if (rooms.size)
+        io.to([...rooms])
+          .except(ownRoom)
+          .emit('presence', { userId, status: 'offline' })
+    })
+
+    function handle(event, dispatch) {
+      socket.on(event, async (data, ack) => {
+        try {
+          const id = String(objectId(data?.conversationId))
+          const payload = await inConversation(id, () => dispatch(data))
+          respond(socket, ack, { ok: true, ...payload })
+        } catch (error) {
+          if (!error.statusCode) console.error('聊天操作失败', event, error.name)
+          respond(socket, ack, {
+            ok: false,
+            code: error.statusCode || 500,
+            message: error.statusCode ? error.message : '暂未确认，请稍后重试',
           })
         }
+      })
+    }
+
+    handle('sendMessage', async (data) => {
+      const { conv, payload, changed } = await saveMessage(userId, data)
+      if (changed) {
+        if (conv.hiddenFor || !conv.lastMessageId) joinConversation(io, { ...conv, hiddenFor: null })
+        notifyMembers(io, conv, 'newMessage', payload)
       }
+      return payload
     })
+
+    handle('markRead', async (data) => {
+      const { conversation, changed } = await readThrough(userId, data)
+      if (changed) io.to(ownRoom).emit('conversationRead', { conversation })
+      return { conversation }
+    })
+
+    try {
+      const conversations = await Conversation.find({ 'participants.userId': userId, hiddenFor: { $ne: userId } })
+        .select('_id participants.userId isGroup hiddenFor')
+        .lean()
+      if (!socket.connected) return
+      const online = new Set()
+      const joined = []
+      for (const conv of conversations) {
+        const id = String(conv._id)
+        socket.join(id)
+        if (conv.isGroup || conv.hiddenFor) continue
+        if (!rooms.has(id)) {
+          joined.push(id)
+          rooms.add(id)
+        }
+        for (const peer of participantIds(conv)) {
+          if (peer !== userId && userSockets.has(peer)) online.add(peer)
+        }
+      }
+      socket.emit('presence:init', { onlineUserIds: [...online] })
+      if (joined.length) socket.to(joined).except(ownRoom).emit('presence', { userId, status: 'online' })
+      socket.emit('connected', { userId })
+    } catch (error) {
+      console.error('聊天初始化失败', error.name)
+      socket.disconnect(true)
+    }
   })
 }
-
-export { userSockets }

@@ -1,8 +1,8 @@
 import axios, { type AxiosInstance, type InternalAxiosRequestConfig } from 'axios'
 
-import { refreshAccessToken } from './auth.ts'
-
 import { useUserStore } from '@/stores'
+
+type SessionRequest = InternalAxiosRequestConfig & { _account?: string; _retry?: boolean }
 
 const axiosInstance: AxiosInstance = axios.create({
   baseURL: import.meta.env.VITE_API_BASE_URL,
@@ -13,28 +13,14 @@ const axiosInstance: AxiosInstance = axios.create({
   withCredentials: true,
 })
 
-// 标记是否正在刷新token
-let isRefreshingToken = false
-// 存储在刷新token期间收到的请求
-let failedQueue: any[] = []
-
-const processQueue = (error: any, token: string | null = null) => {
-  failedQueue.forEach((prom) => {
-    if (error) {
-      prom.reject(error)
-    } else {
-      prom.resolve(token)
-    }
-  })
-  failedQueue = []
-}
-
 // 请求拦截器 (Request Interceptor)
 axiosInstance.interceptors.request.use(
-  (config: InternalAxiosRequestConfig) => {
+  (config: SessionRequest) => {
     const userStore = useUserStore()
+    if (config._retry && config._account !== userStore.user?._id) throw new Error('当前账号已更改')
     // 将 AccessToken 放到请求头
     if (userStore.isAuthenticated) {
+      config._account = userStore.user?._id
       config.headers.Authorization = `Bearer ${userStore.accessToken}`
     }
     return config
@@ -52,7 +38,7 @@ axiosInstance.interceptors.response.use(
   },
   async (error) => {
     // 原始请求配置
-    const originalRequest = error.config
+    const originalRequest: SessionRequest | undefined = error.config
 
     let userFriendlyMessage = '操作失败，请稍后重试'
     // 服务区响应状态码不在 2xx 范围内
@@ -61,52 +47,21 @@ axiosInstance.interceptors.response.use(
 
       switch (status) {
         case 401:
-          if (data?.code === 'TOKEN_EXPIRED' && !originalRequest._retry) {
-            // 如果 Token 正在刷新，则将请求加入队列
-            if (isRefreshingToken) {
-              return new Promise((resolve, reject) => {
-                failedQueue.push({ resolve, reject })
-              })
-                .then((token) => {
-                  originalRequest.headers.Authorization = `Bearer ${token}`
-                  return axiosInstance(originalRequest)
-                })
-                .catch((err) => {
-                  return Promise.reject(err)
-                })
-            }
-
-            isRefreshingToken = true
-
+          if (
+            data?.code === 'TOKEN_EXPIRED' &&
+            originalRequest?._account &&
+            !originalRequest._retry &&
+            !['/auth/refresh-token', '/auth/logout'].includes(originalRequest.url || '')
+          ) {
             const userStore = useUserStore()
+            if (originalRequest._account !== userStore.user?._id) break
             originalRequest._retry = true
-            console.log('未授权访问, 尝试刷新token')
-
-            try {
-              const { accessToken, user } = await refreshAccessToken()
-
-              if (accessToken) {
-                userStore.setUser(user)
-                userStore.setAccessToken(accessToken)
-                // 更新原始请求的Authorization头
-                originalRequest.headers.Authorization = `Bearer ${accessToken}`
-                // 执行挂起的请求
-                processQueue(null, accessToken)
-                // 重试原始请求
-                return axiosInstance(originalRequest)
-              }
-            } catch (refreshError) {
-              processQueue(refreshError, null)
-              const userStore = useUserStore()
-              userStore.logout()
-              return Promise.reject(refreshError)
-            } finally {
-              // 重置刷新状态
-              isRefreshingToken = false
-            }
-          } else {
-            userFriendlyMessage = data?.message || '认证失败，请重新登录'
+            // 其他请求可能已经完成刷新。迟到的 401 沿用新令牌，不能在切号后重放。
+            const sameToken = originalRequest.headers.Authorization === `Bearer ${userStore.accessToken}`
+            if ((await userStore.ensureValidToken(sameToken)) && originalRequest._account === userStore.user?._id)
+              return axiosInstance(originalRequest)
           }
+          userFriendlyMessage = data?.message || '认证失败，请重新登录'
           break
         case 403:
           // 服务器拒绝执行，可能是权限不足

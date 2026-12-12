@@ -1,29 +1,36 @@
 import axiosInstance from './axiosInstance'
 
-import {
-  type Conversation,
-  type ChatMessage,
-  type CreateGroupChatPayload,
-  type CreatePrivateChatPayload,
-  type CreateConversationResponse,
+import type {
+  ChatUser,
+  Conversation,
+  ConversationResponse,
+  CreatePrivateChatPayload,
+  CreateGroupChatPayload,
+  MessagePage,
 } from '@/types'
 
-// 获取会话列表
-export const getMyConversations = async (): Promise<{ message: string; conversations: Conversation[] }> => {
-  return await axiosInstance.get('/chat')
-}
-
-// 创建新会话
-export const createConversationAPI = async (
-  data: CreateGroupChatPayload | CreatePrivateChatPayload
-): Promise<CreateConversationResponse> => {
-  return await axiosInstance.post('/chat', data)
-}
-
-// 获取单个会话的消息
-export const getMessages = async (
-  id: string,
+export const getMyConversations = (
   cursor?: string
-): Promise<{ message: string; messages: ChatMessage[]; nextCursor: string | null }> => {
-  return await axiosInstance.get(`/chat/${id}/messages`, { params: { cursor } })
-}
+): Promise<{ conversations: Conversation[]; nextCursor: string | null }> =>
+  axiosInstance.get('/chat', { params: { cursor } })
+
+export const getConversation = (id: string): Promise<ConversationResponse> =>
+  axiosInstance.get(`/chat/${encodeURIComponent(id)}`)
+
+export const getChatUnread = (): Promise<{ unread: Array<{ _id: string; unreadCount: number }> }> =>
+  axiosInstance.get('/chat/unread')
+
+export const saveChatSettings = (
+  id: string,
+  settings: Pick<Conversation, 'isSticky' | 'isMuted' | 'peerNickname'>
+): Promise<ConversationResponse> => axiosInstance.patch(`/chat/${encodeURIComponent(id)}/settings`, settings)
+
+export const searchChatUsers = (q: string, signal?: AbortSignal): Promise<{ users: ChatUser[] }> =>
+  axiosInstance.get('/chat/recipients', { params: { q }, signal })
+
+export const createConversationAPI = (
+  data: CreateGroupChatPayload | CreatePrivateChatPayload
+): Promise<ConversationResponse> => axiosInstance.post('/chat', data)
+
+export const getMessages = (id: string, cursor?: string, after?: string): Promise<MessagePage> =>
+  axiosInstance.get(`/chat/${encodeURIComponent(id)}/messages`, { params: { cursor, after } })

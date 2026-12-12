@@ -16,6 +16,7 @@
     "prepare": "husky",
     "commit": "cz",
     "dev": "concurrently \"npm:dev --workspace=frontend\" \"npm:dev --workspace=backend\"",
+    "test:chat": "node --test test/chat.test.js",
     "build": "npm run build --workspace=frontend",
     "format": "prettier --write . --cache",
     "lint": "eslint .",

@@ -9,10 +9,19 @@
         <button
           v-if="item.href"
           @click="handleLinkClick(item.href)"
+          :aria-label="
+            item.href === '/messages' && chat.unreadLabel ? item.label + '，' + chat.unreadLabel : item.label
+          "
           class="flex h-full w-[3.2rem] cursor-pointer xl:w-full"
         >
           <div class="relative flex h-[3.2rem] items-center justify-center rounded-full sm:w-[3.2rem]">
             <component :is="item.icon" :size="'1.7rem'" :class="[{ 'active-icon': activeIndex === index }]" />
+            <span
+              v-if="item.href === '/messages' && chat.unreadCount"
+              class="absolute top-0 right-0 min-w-5 rounded-full bg-[#0877c3] px-1 text-center text-xs leading-5 font-bold text-white"
+            >
+              {{ chat.unreadCount >= 100 ? '99+' : chat.unreadCount }}
+            </span>
             <span class="absolute left-[3.4rem] hidden text-nowrap xl:block">{{ item.label }}</span>
           </div>
         </button>
@@ -36,7 +45,7 @@
 import { type Component, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { useUserStore } from '@/stores'
+import { useChatStore, useUserStore } from '@/stores'
 
 interface NavItem {
   icon: Component
@@ -61,6 +70,7 @@ const emit = defineEmits<{
 const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
+const chat = useChatStore()
 
 const handleLinkClick = (href: string) => {
   const protectedRoutes = ['/profile']
@@ -82,6 +92,8 @@ const handleAction = (actionType?: string) => {
 }
 
 const activeIndex = computed(() => {
+  if (route.name === 'Messages' && route.query.filter === 'groups')
+    return props.items.findIndex((item) => item.href === '/groups')
   const index = props.items.findIndex((item) => item.href && route.path.includes(item.href))
   return index !== -1 ? index : props.initialActiveIndex
 })

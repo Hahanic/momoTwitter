@@ -52,6 +52,10 @@ const layoutRoutes: Array<RouteRecordRaw> = [
         ],
       },
       {
+        path: '/groups',
+        redirect: { name: 'Messages', query: { filter: 'groups' } },
+      },
+      {
         path: '/messages/:id?',
         name: 'Messages',
         component: () => import('@/views/layout/messages/index.vue'),

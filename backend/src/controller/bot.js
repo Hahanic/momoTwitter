@@ -1,5 +1,5 @@
 import AiConversation from '../db/model/AiConversation.js'
-import { chatWithAI } from '../services/aiService.js'
+import { chatWithAI, readChatContent } from '../services/aiService.js'
 import { sendResponse } from '../utils/index.js'
 
 // 最大上下文消息数
@@ -40,98 +40,41 @@ export const chatWithBot = async (req, res) => {
   const recentMessages = conversation.messages.filter((m) => m.role !== 'system').slice(-MAX_CONTEXT_MESSAGES)
   const messagesForApi = systemMessage ? [systemMessage, ...recentMessages] : recentMessages
 
-  // 设置SSE响应头
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
-  res.setHeader('Cache-Control', 'no-cache')
-  res.setHeader('Connection', 'keep-alive')
-  res.flushHeaders()
+  const controller = new AbortController()
+  res.once('close', () => controller.abort())
 
-  const stream = await chatWithAI(messagesForApi)
-
+  // 上游鉴权失败时仍可返回 JSON，收到首段正文后再发送 SSE 响应头。
+  const stream = await chatWithAI(messagesForApi, controller.signal)
   let fullContent = ''
-  let initialChunk = true
-  let buffer = ''
 
-  stream.on('data', (chunk) => {
-    buffer += chunk.toString('utf-8')
-
-    // 只要缓冲区中包含完整的消息分隔符，就持续处理
-    while (buffer.includes('\n\n')) {
-      const messageEndIndex = buffer.indexOf('\n\n')
-      // 提取一个完整的消息块
-      const messageBlock = buffer.substring(0, messageEndIndex)
-      // 从缓冲区移除已处理的消息
-      buffer = buffer.substring(messageEndIndex + 2)
-
-      const lines = messageBlock.split('\n')
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const dataStr = line.substring(6).trim()
-          if (dataStr === '[DONE]') {
-            continue
-          }
-          try {
-            const data = JSON.parse(dataStr)
-            const delta = data.choices?.[0]?.delta?.content
-
-            if (delta) {
-              fullContent += delta
-              if (initialChunk) {
-                // 第一块数据包含 conversationId 和 role (assistant)
-                const simplifiedData = {
-                  choices: [
-                    {
-                      delta: {
-                        role: data.choices[0].delta.role,
-                        content: delta,
-                      },
-                    },
-                  ],
-                  conversationId: conversation._id,
-                }
-                res.write(`data: ${JSON.stringify(simplifiedData)}\n\n`)
-                initialChunk = false
-              } else {
-                // 后续数据只包含 content
-                const simplifiedData = {
-                  choices: [
-                    {
-                      delta: {
-                        content: delta,
-                      },
-                    },
-                  ],
-                }
-                res.write(`data: ${JSON.stringify(simplifiedData)}\n\n`)
-              }
-            }
-          } catch (parseError) {
-            console.error('JSON解析失败，跳过该数据块:', dataStr)
-          }
-        }
+  try {
+    for await (const content of readChatContent(stream)) {
+      const delta = { content }
+      const chunk = { choices: [{ delta }] }
+      if (!fullContent) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-cache')
+        res.setHeader('Connection', 'keep-alive')
+        delta.role = 'assistant'
+        chunk.conversationId = conversation._id
       }
+      fullContent += content
+      res.write(`data: ${JSON.stringify(chunk)}\n\n`)
     }
-  })
+    if (!fullContent.trim()) throw new Error('AI 回复为空')
+  } catch {
+    if (res.destroyed) return
+    if (!res.headersSent) return sendResponse(res, 502, 'AI聊天服务暂时不可用')
+    return res.destroy()
+  }
 
-  stream.on('end', async () => {
-    try {
-      if (fullContent) {
-        const assistantMessage = { role: 'assistant', content: fullContent }
-        conversation.messages.push(assistantMessage)
-        await conversation.save()
-      }
-    } catch (dbError) {
-      console.error('保存对话失败:', dbError)
-    } finally {
-      res.write('data: [DONE]\n\n') // 手动发送结束信号给前端
-      res.end()
-    }
-  })
-
-  stream.on('error', (err) => {
-    console.error('AI Stream Error:', err)
-    res.end()
-  })
+  try {
+    conversation.messages.push({ role: 'assistant', content: fullContent })
+    await conversation.save()
+  } catch (error) {
+    console.error('保存对话失败', error.name)
+  }
+  res.end('data: [DONE]\n\n')
 }
 
 // 获取对话列表

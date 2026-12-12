@@ -5,7 +5,7 @@
   "editor.defaultFormatter": "esbenp.prettier-vscode",
   "files.autoSave": "off",
   "editor.fontSize": 34,
-  "workbench.preferredLightColorTheme": "Default Light Modern",
+  "workbench.preferredLightColorTheme": "Light Modern",
   "chat.editor.fontSize": 30,
   "chat.setup.signInDialogVariant": "default",
   "inlineChat.holdToSpeech": true,

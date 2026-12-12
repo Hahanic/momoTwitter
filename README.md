@@ -24,7 +24,7 @@
 - 发帖、回复、引用、转推、点赞、收藏、浏览数统计与翻译
 - 用户主页多分类（Posts / Replies / Likes / Bookmarks）
 - 私信与群聊（实时在线状态、未读数、消息增量加载）
-- AI 能力：基于七牛云 OpenAI 接口（deepseek-v3）实现帖子翻译与聊天流式输出
+- 帖子翻译和流式聊天直接调用 [DeepSeek 官方 API](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/)
 - 媒体上传：接入 Cloudflare R2（S3 兼容）并返回公共访问 URL
 - 前端 Token 过期自动刷新队列化处理，避免并发重复刷新
 
@@ -86,7 +86,7 @@
 | 数据库 | MongoDB + Mongoose 8 |
 | 鉴权 | JWT (Access + Refresh), bcrypt |
 | 云存储 | Cloudflare R2 (S3Client) |
-| AI 服务 | 七牛云 OpenAI 接口 (deepseek-v3) |
+| AI 服务 | DeepSeek Chat |
 | 其他 | ua-parser-js, multer, dotenv |
 
 ## 目录结构（简化）
@@ -131,7 +131,7 @@ momoTwitter/
 | JWT_SECRET | JWT 签名密钥（必须）|
 | REGISTER_PASSWORD | 限制注册的口令（可选）|
 | Test_Server | 测试跨域白名单（例如手机局域网访问）|
-| QINIU_AI_API_KEY | 七牛云 AI 接口 Key（翻译/聊天）|
+| DEEPSEEK_API_KEY |
 | CLOUDFLARE_ACCOUNT_ID | R2 账号 |
 | CLOUDFLARE_ACCESS_KEY_ID | R2 Access Key |
 | CLOUDFLARE_SECRET_ACCESS_KEY | R2 Secret Key |
@@ -156,6 +156,9 @@ npm install
 
 # 开发同时启动前后端
 npm run dev
+
+# 离线测试后端 AI 功能，无需真实 API 密钥或 MongoDB
+npm test --workspace=backend
 
 # 仅前端构建
 npm run build
@@ -273,7 +276,8 @@ npm run commit
 ```powershell
 git clone https://github.com/Hahanic/momoTwitter.git
 cd momoTwitter
-cp backend/.env.example backend/.env   # 如需，可自行创建示例文件
+if (-not (Test-Path backend/.env)) { Copy-Item backend/.env.example backend/.env }
+# 按上方环境变量说明填写 backend/.env
 cp frontend/.env.example frontend/.env # 设置 VITE_API_BASE_URL & VITE_BASE_URL
 npm install
 npm run dev
@@ -289,7 +293,7 @@ npm run dev
 |------|------|
 | 401 Token 过期频繁 | 检查本地时间是否同步，确认 JWT_SECRET 一致，并正确携带 Cookie（刷新接口需要）。|
 | 图片无法访问 | 核对 `CLOUDFLARE_R2_PUBLIC_URL`，需为实际绑定的公开域名或默认访问前缀。|
-| AI 翻译失败 | 确认 `QINIU_AI_API_KEY` 有效；网络是否可访问七牛云接口。|
+| 翻译或 AI 聊天失败 | 检查后端的 `DEEPSEEK_API_KEY`、模型名称和网络连接。可根据后端日志中的状态码查阅 [DeepSeek 错误码](https://api-docs.deepseek.com/zh-cn/quick_start/error_codes/)。|
 | Mongo 鉴权失败 | 若未启用鉴权，删除 `MONGO_USER` / `PASSWORD` 并调整连接配置。|
 
 ## 待办与改进

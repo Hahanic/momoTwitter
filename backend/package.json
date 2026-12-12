@@ -4,8 +4,8 @@
   "main": "src/index.js",
   "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "dev": "nodemon index.js",
+    "test": "node --test",
+    "dev": "nodemon src/index.js",
     "insert-posts": "node scripts/insertPosts.js"
   },
   "author": "Hahanic",
